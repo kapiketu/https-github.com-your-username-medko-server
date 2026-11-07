@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Medko Admin Command Center (Private Local)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0F172A;
+      --card-bg: #1E293B;
+      --border: #334155;
+      --text: #F8FAFC;
+      --text-muted: #94A3B8;
+      --primary: #3B82F6;
+      --success: #10B981;
+      --warning: #F59E0B;
+      --danger: #EF4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Plus Jakarta Sans', sans-serif; }
+    body { background-color: var(--bg); color: var(--text); padding: 24px; min-height: 100vh; }
+    .container { max-width: 1200px; margin: 0 auto; }
+    
+    /* Top Header */
+    .header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 24px; border-bottom: 1px solid var(--border); margin-bottom: 24px; }
+    .header h1 { font-size: 1.5rem; font-weight: 800; display: flex; align-items: center; gap: 10px; }
+    .header .badge-local { background: rgba(16, 185, 129, 0.15); color: var(--success); border: 1px solid rgba(16, 185, 129, 0.3); font-size: 0.75rem; font-weight: 700; padding: 4px 10px; border-radius: 20px; }
+    .btn-refresh { background: #334155; color: #fff; border: 1px solid #475569; padding: 8px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; transition: all 0.2s; font-size: 0.85rem; }
+    .btn-refresh:hover { background: #475569; }
+
+    /* KPI Grid */
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 28px; }
+    .kpi-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; padding: 20px; position: relative; overflow: hidden; }
+    .kpi-card.highlight { border-color: rgba(16, 185, 129, 0.4); background: linear-gradient(135deg, #1E293B 0%, #064E3B 100%); }
+    .kpi-title { font-size: 0.8rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; }
+    .kpi-value { font-size: 2rem; font-weight: 800; color: #fff; margin-bottom: 6px; }
+    .kpi-sub { font-size: 0.75rem; color: var(--text-muted); }
+
+    /* Tables & Cards */
+    .section-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; padding: 24px; margin-bottom: 24px; }
+    .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+    .section-title { font-size: 1.1rem; font-weight: 700; }
+
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; }
+    th { padding: 12px 14px; background: rgba(0,0,0,0.2); color: var(--text-muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid var(--border); }
+    td { padding: 14px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: middle; }
+    tr:hover { background: rgba(255,255,255,0.02); }
+
+    .badge-status { padding: 4px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: 700; display: inline-flex; align-items: center; gap: 4px; }
+    .badge-active { background: rgba(16, 185, 129, 0.15); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .badge-paused { background: rgba(245, 158, 11, 0.15); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.3); }
+
+    .action-btn { padding: 6px 12px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; cursor: pointer; border: none; transition: 0.2s; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
+    .btn-toggle { background: #334155; color: #fff; }
+    .btn-toggle:hover { background: #475569; }
+    .btn-call { background: #2563EB; color: #fff; }
+    .btn-wa { background: #059669; color: #fff; }
+
+    /* Country stats */
+    .country-pill { display: inline-flex; align-items: center; gap: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); padding: 8px 14px; border-radius: 10px; font-size: 0.85rem; margin-right: 8px; margin-bottom: 8px; }
+
+    /* Notice Box */
+    .callout { background: rgba(59, 130, 246, 0.1); border-left: 4px solid var(--primary); padding: 14px 16px; border-radius: 0 8px 8px 0; font-size: 0.85rem; line-height: 1.5; color: #CBD5E1; margin-top: 16px; }
+  </style>
+</head>
+<body>
+
+  <div class="container">
+    
+    <!-- Header -->
+    <div class="header">
+      <div>
+        <h1>🛡️ Medko Admin Command Center <span class="badge-local">🔒 LOCAL ONLY</span></h1>
+        <p style="font-size:0.8rem; color:var(--text-muted); margin-top:4px;">Private Administrative Console • Direct Financial & Campaign Control</p>
+      </div>
+      <div>
+        <button class="btn-refresh" onclick="loadAdminData()">🔄 Refresh Data</button>
+      </div>
+    </div>
+
+    <!-- KPI Grid -->
+    <div class="kpi-grid">
+      <!-- 1. Money to Keep (Your Profit) -->
+      <div class="kpi-card highlight">
+        <div class="kpi-title">💵 Your 20% Net Profit (Keep)</div>
+        <div class="kpi-value" id="kpi-profit">₹0</div>
+        <div class="kpi-sub">Your pure weekly platform profit from ads</div>
+      </div>
+
+      <!-- 2. Google Ad Spend -->
+      <div class="kpi-card">
+        <div class="kpi-title">📢 Google Ads Budget</div>
+        <div class="kpi-value" id="kpi-spend">₹0</div>
+        <div class="kpi-sub">Total ad spend running on Google Search</div>
+      </div>
+
+      <!-- 3. Total Billed -->
+      <div class="kpi-card">
+        <div class="kpi-title">💳 Total Weekly Billed</div>
+        <div class="kpi-value" id="kpi-billed">₹0</div>
+        <div class="kpi-sub">Total collected from all doctors via Razorpay</div>
+      </div>
+
+      <!-- 4. Active Campaigns -->
+      <div class="kpi-card">
+        <div class="kpi-title">👨‍⚕️ Doctors Running Ads</div>
+        <div class="kpi-value" id="kpi-active-docs">0</div>
+        <div class="kpi-sub"><span id="kpi-total-docs">0</span> total registered doctors</div>
+      </div>
+    </div>
+
+    <!-- Active Ads Campaign Table -->
+    <div class="section-card">
+      <div class="section-header">
+        <div class="section-title">📣 Active Doctor Google Call Ads</div>
+        <div style="font-size:0.8rem; color:var(--text-muted);">Real-time campaigns & instant manual overrides</div>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Doctor & Clinic</th>
+              <th>Target Location</th>
+              <th>Doctor Direct Contact</th>
+              <th>Daily Budget</th>
+              <th>Weekly Total</th>
+              <th>Your 20% Cut</th>
+              <th>Status</th>
+              <th>Actions / Override</th>
+            </tr>
+          </thead>
+          <tbody id="ads-table-body">
+            <tr><td colspan="8" style="text-align:center; padding:30px; color:var(--text-muted);">Loading live campaigns...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        💡 <strong>Manual Override & Doctor White-Glove Support:</strong> If a doctor's campaign needs tweaking, or if an ad needs manual review, click <strong>"WhatsApp"</strong> or <strong>"Call"</strong> to contact the doctor directly. You can also pause their campaign with 1 click above or in your master <strong>Google Ads Manager (MCC)</strong> at <code>ads.google.com</code>.
+      </div>
+    </div>
+
+    <!-- Global Demographics -->
+    <div class="section-card">
+      <div class="section-title" style="margin-bottom:14px;">🌐 Global Doctor Geographic Breakdown</div>
+      <div id="countries-list" style="display:flex; flex-wrap:wrap;">
+        <span class="country-pill">Loading countries...</span>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    async function loadAdminData() {
+      try {
+        const res = await fetch('/api/admin/data');
+        if (!res.ok) throw new Error('Failed to load admin data');
+        const data = await res.json();
+
+        // Populate KPIs
+        document.getElementById('kpi-profit').textContent = '₹' + (data.weeklyPlatformFee || 0).toLocaleString();
+        document.getElementById('kpi-spend').textContent = '₹' + (data.weeklyAdSpend || 0).toLocaleString();
+        document.getElementById('kpi-billed').textContent = '₹' + (data.weeklyTotalBilled || 0).toLocaleString();
+        document.getElementById('kpi-active-docs').textContent = (data.activeAdsCount || 0);
+        document.getElementById('kpi-total-docs').textContent = (data.totalDoctors || 0);
+
+        // Populate Table
+        const tbody = document.getElementById('ads-table-body');
+        if (!data.campaigns || data.campaigns.length === 0) {
+          tbody.innerHTML = `
+            <tr>
+              <td colspan="8" style="text-align:center; padding:40px 20px; color:var(--text-muted);">
+                <div style="font-size:2rem; margin-bottom:8px;">📢</div>
+                <div style="font-weight:700; color:#fff; margin-bottom:4px;">No Active Ad Campaigns</div>
+                <p style="font-size:0.8rem;">When doctors activate Google Call Ads from their app, their live campaigns, budget, and your 20% profit will appear here in real time.</p>
+              </td>
+            </tr>
+          `;
+        } else {
+          tbody.innerHTML = data.campaigns.map(c => {
+            const statusBadge = c.enabled 
+              ? '<span class="badge-status badge-active">🟢 Running</span>' 
+              : '<span class="badge-status badge-paused">⏸️ Paused</span>';
+
+            const cleanPhone = (c.phone || '').replace(/\D/g, '');
+            const toggleText = c.enabled ? 'Pause' : 'Resume';
+            const toggleColor = c.enabled ? '#EF4444' : '#10B981';
+
+            return `
+              <tr>
+                <td>
+                  <strong>${c.name}</strong>
+                  <div style="font-size:0.75rem; color:var(--text-muted);">${c.specialty || 'General Practitioner'}</div>
+                </td>
+                <td>
+                  <strong>${c.location || 'All City'}</strong>
+                  <div style="font-size:0.75rem; color:var(--text-muted);">${c.country || 'Global'}</div>
+                </td>
+                <td>
+                  <div style="display:flex; gap:6px;">
+                    ${cleanPhone ? `<a href="tel:${c.phone}" class="action-btn btn-call" title="Call Doctor">📞 Call</a>` : ''}
+                    ${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" class="action-btn btn-wa" title="WhatsApp Doctor">💬 WhatsApp</a>` : ''}
+                  </div>
+                </td>
+                <td><strong>₹${c.dailyBudget}</strong>/day</td>
+                <td><strong>₹${c.weeklyTotal}</strong>/week</td>
+                <td style="color:#34D399; font-weight:700;">+₹${c.weeklyCut}</td>
+                <td>${statusBadge}</td>
+                <td>
+                  <button class="action-btn btn-toggle" style="background:${toggleColor};" onclick="toggleDoctorAd('${c.id}', ${!c.enabled})">
+                    ${toggleText}
+                  </button>
+                </td>
+              </tr>
+            `;
+          }).join('');
+        }
+
+        // Populate Countries
+        const countriesDiv = document.getElementById('countries-list');
+        if (data.countries && Object.keys(data.countries).length > 0) {
+          countriesDiv.innerHTML = Object.entries(data.countries).map(([code, count]) => {
+            const flag = code === '+55' ? '🇧🇷 Brazil (+55)' : code === '+91' ? '🇮🇳 India (+91)' : code === '+1' ? '🇺🇸 USA (+1)' : code;
+            return `<span class="country-pill"><strong>${flag}</strong>: ${count} doctor(s)</span>`;
+          }).join('');
+        } else {
+          countriesDiv.innerHTML = '<span class="country-pill">No geographical data yet</span>';
+        }
+
+      } catch (err) {
+        console.error("Admin Load Error:", err);
+      }
+    }
+
+    async function toggleDoctorAd(doctorId, newStatus) {
+      if (!confirm(`Are you sure you want to ${newStatus ? 'RESUME' : 'PAUSE'} ads for this doctor?`)) return;
+      try {
+        const res = await fetch('/api/admin/toggle-ad', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ doctorId, enabled: newStatus })
+        });
+        const result = await res.json();
+        if (result.success) {
+          loadAdminData();
+        } else {
+          alert('Error: ' + (result.error || 'Failed to update'));
+        }
+      } catch (e) {
+        alert('Server connection error: ' + e.message);
+      }
+    }
+
+    // Load immediately on page load
+    loadAdminData();
+    // Auto-refresh every 30 seconds
+    setInterval(loadAdminData, 30000);
+  </script>
+</body>
+</html>
+
