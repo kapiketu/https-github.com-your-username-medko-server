@@ -88,8 +88,6 @@ app.post('/create-subscription', async (req, res) => {
 });
 
 // ===== PRIVATE LOCAL ADMIN DASHBOARD =====
-const path = require('path');
-const fs = require('fs');
 const REGISTRY_FILE = path.join(__dirname, 'ads_registry.json');
 
 function loadAdsRegistry() {
@@ -962,6 +960,47 @@ function createFirebaseCustomToken(uid, serviceAccount) {
 const MSG91_AUTH_KEY = process.env.MSG91_AUTH_KEY;
 const MSG91_WIDGET_ID = process.env.MSG91_WIDGET_ID;
 
+const https = require('https');
+const msg91Agent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 50,
+  maxFreeSockets: 10,
+  timeout: 30000,
+  keepAliveMsecs: 60000
+});
+
+function postMSG91(urlPath, body) {
+  return new Promise((resolve, reject) => {
+    const postData = JSON.stringify(body);
+    const req = https.request({
+      hostname: 'api.msg91.com',
+      port: 443,
+      path: urlPath,
+      method: 'POST',
+      agent: msg91Agent,
+      headers: {
+        'authkey': MSG91_AUTH_KEY,
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(postData),
+        'connection': 'keep-alive'
+      }
+    }, (res) => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(data));
+        } catch (e) {
+          resolve({ error: 'Invalid JSON from MSG91', raw: data });
+        }
+      });
+    });
+    req.on('error', reject);
+    req.write(postData);
+    req.end();
+  });
+}
+
 // Helper: Normalize international phone with country code into clean digits
 function extractCleanPhone(phone, countryCode, fullPhone) {
   let clean = (fullPhone || phone || '').replace(/\D/g, '');
@@ -994,19 +1033,11 @@ app.post('/api/send-doctor-otp', async (req, res) => {
       });
     }
 
-    const response = await fetch('https://api.msg91.com/api/v5/widget/sendOtp', {
-      method: 'POST',
-      headers: {
-        'authkey': MSG91_AUTH_KEY,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        widgetId: MSG91_WIDGET_ID,
-        identifier: cleanPhone
-      })
+    const data = await postMSG91('/api/v5/widget/sendOtp', {
+      widgetId: MSG91_WIDGET_ID,
+      identifier: cleanPhone
     });
 
-    const data = await response.json();
     console.log("⚡️ [DEBUG] MSG91 Doctor Send OTP response:", data);
 
     if (data.type === 'success' || data.reqId || data.message) {
@@ -1045,20 +1076,12 @@ app.post('/api/verify-doctor-otp', async (req, res) => {
         return res.status(500).json({ error: "MSG91 Credentials not configured" });
       }
 
-      const response = await fetch('https://api.msg91.com/api/v5/widget/verifyOtp', {
-        method: 'POST',
-        headers: {
-          'authkey': MSG91_AUTH_KEY,
-          'content-type': 'application/json'
-        },
-        body: JSON.stringify({
-          widgetId: MSG91_WIDGET_ID,
-          reqId: reqId,
-          otp: otp
-        })
+      const data = await postMSG91('/api/v5/widget/verifyOtp', {
+        widgetId: MSG91_WIDGET_ID,
+        reqId: reqId,
+        otp: otp
       });
 
-      const data = await response.json();
       console.log("⚡️ [DEBUG] MSG91 Doctor Verify OTP response:", data);
 
       if (data.type === 'success' || data.status === 'success') {
@@ -1105,19 +1128,11 @@ app.post('/api/send-patient-otp', async (req, res) => {
       });
     }
 
-    const response = await fetch('https://api.msg91.com/api/v5/widget/sendOtp', {
-      method: 'POST',
-      headers: {
-        'authkey': MSG91_AUTH_KEY,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        widgetId: MSG91_WIDGET_ID,
-        identifier: cleanPhone
-      })
+    const data = await postMSG91('/api/v5/widget/sendOtp', {
+      widgetId: MSG91_WIDGET_ID,
+      identifier: cleanPhone
     });
 
-    const data = await response.json();
     console.log("⚡️ [DEBUG] MSG91 Send OTP response:", data);
 
     if (data.type === 'success' || data.reqId || data.message) {
@@ -1152,20 +1167,12 @@ app.post('/api/verify-patient-otp', async (req, res) => {
       return res.status(500).json({ error: "MSG91 Credentials not configured" });
     }
 
-    const response = await fetch('https://api.msg91.com/api/v5/widget/verifyOtp', {
-      method: 'POST',
-      headers: {
-        'authkey': MSG91_AUTH_KEY,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        widgetId: MSG91_WIDGET_ID,
-        reqId: reqId,
-        otp: otp
-      })
+    const data = await postMSG91('/api/v5/widget/verifyOtp', {
+      widgetId: MSG91_WIDGET_ID,
+      reqId: reqId,
+      otp: otp
     });
 
-    const data = await response.json();
     console.log("⚡️ [DEBUG] MSG91 Verify OTP response:", data);
 
     if (data.type === 'success' || data.status === 'success') {
