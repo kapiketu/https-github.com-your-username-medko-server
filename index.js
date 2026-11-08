@@ -9,6 +9,12 @@ const cors = require('cors');
 console.log("⚡️ [DEBUG] cors loaded.");
 const path = require('path');
 const fs = require('fs');
+let admin = null;
+try {
+  admin = require('firebase-admin');
+} catch (e) {
+  console.warn("⚠️ firebase-admin module not found yet. Push notifications will run in fallback mode.");
+}
 
 let serviceAccount = null;
 try {
@@ -33,6 +39,20 @@ try {
   console.warn("⚠️ Warning: Could not initialize serviceAccount:", err.message);
 }
 
+let adminApp = null;
+try {
+  if (admin && serviceAccount) {
+    adminApp = admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount)
+    });
+    console.log("⚡️ [DEBUG] Firebase Admin SDK initialized for Push Notifications.");
+  } else {
+    console.warn("⚠️ Firebase Admin SDK not initialized: " + (!admin ? "firebase-admin module missing" : "serviceAccount missing"));
+  }
+} catch (e) {
+  console.warn("⚠️ Firebase Admin SDK init note:", e.message);
+}
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -44,6 +64,112 @@ app.get('/', (req, res) => {
 });
 app.get('/health', (req, res) => {
   res.json({ status: 'healthy' });
+});
+
+// ===== PUSH NOTIFICATIONS API =====
+
+// 1. Save or update user FCM/APNs push token in Firestore
+app.post('/api/save-push-token', async (req, res) => {
+  try {
+    const { userId, role, pushToken } = req.body;
+    if (!userId || !pushToken) {
+      return res.status(400).json({ error: "Missing userId or pushToken" });
+    }
+    if (!adminApp) {
+      return res.status(500).json({ error: "Firebase Admin not initialized on server" });
+    }
+    const db = admin.firestore();
+    const collection = role === 'doctor' ? 'doctors' : 'patients';
+    await db.collection(collection).doc(userId).set({
+      pushToken: pushToken,
+      pushTokenUpdatedAt: new Date().toISOString()
+    }, { merge: true });
+
+    console.log(`⚡️ [Push] Token registered in Firestore for ${role} ${userId}`);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Error saving push token:", error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 2. Dispatch native push notification to target user
+app.post('/api/send-push', async (req, res) => {
+  try {
+    const { targetUserId, targetRole, title, body, data } = req.body;
+    if (!title || !body) {
+      return res.status(400).json({ error: "Missing title or body" });
+    }
+
+    if (!adminApp) {
+      console.warn("⚠️ Push skipped: Firebase Admin not initialized.");
+      return res.json({ sent: false, reason: "Firebase Admin not initialized" });
+    }
+
+    let token = req.body.token;
+
+    // Look up token in Firestore if not directly provided
+    if (!token && targetUserId) {
+      const db = admin.firestore();
+      let doc = null;
+      if (targetRole) {
+        const col = targetRole === 'doctor' ? 'doctors' : 'patients';
+        doc = await db.collection(col).doc(targetUserId).get();
+      } else {
+        doc = await db.collection('doctors').doc(targetUserId).get();
+        if (!doc.exists) {
+          doc = await db.collection('patients').doc(targetUserId).get();
+        }
+      }
+
+      if (doc && doc.exists) {
+        const u = doc.data();
+        token = u.pushToken || u.fcmToken;
+      }
+    }
+
+    if (!token) {
+      console.log(`ℹ️ [Push] No push token found for user ${targetUserId}. Stored notification only.`);
+      return res.json({ sent: false, reason: "Target user has no push token registered" });
+    }
+
+    const payload = {
+      token: token,
+      notification: {
+        title: title,
+        body: body
+      },
+      data: {
+        ...(data || {}),
+        title: title,
+        body: body,
+        click_action: 'FLUTTER_NOTIFICATION_CLICK'
+      },
+      android: {
+        priority: 'high',
+        notification: {
+          sound: 'default',
+          channelId: 'medko_alerts',
+          priority: 'max'
+        }
+      },
+      apns: {
+        payload: {
+          aps: {
+            sound: 'default',
+            badge: 1
+          }
+        }
+      }
+    };
+
+    const response = await admin.messaging().send(payload);
+    console.log(`⚡️ [Push] Notification sent to user ${targetUserId}: ${response}`);
+    res.json({ sent: true, messageId: response });
+  } catch (error) {
+    console.error("⚡️ [Push] Failed to send notification:", error.message);
+    res.status(500).json({ error: error.message });
+  }
 });
 
 let razorpay = null;
@@ -87,6 +213,35 @@ app.post('/create-subscription', async (req, res) => {
   }
 });
 
+// Create an order supporting all international currencies (USD, BRL, EUR, GBP, INR, etc.)
+app.post('/create-order', async (req, res) => {
+  try {
+    if (!razorpay) {
+      return res.status(500).json({ error: "Razorpay is not initialized on the server" });
+    }
+    const { amount, currency, notes, receipt } = req.body;
+    if (!amount || isNaN(amount)) {
+      return res.status(400).json({ error: "Invalid or missing amount" });
+    }
+
+    const orderCurrency = (currency || 'INR').toUpperCase();
+    const orderOptions = {
+      amount: Math.round(Number(amount)), // smallest subunit (cents, centavos, paise)
+      currency: orderCurrency,
+      receipt: receipt || ('ads_' + Date.now()),
+      notes: notes || {}
+    };
+
+    console.log(`⚡️ [DEBUG] Creating Razorpay Order: ${orderCurrency} ${orderOptions.amount / 100} (${orderOptions.amount} subunits)`);
+    const order = await razorpay.orders.create(orderOptions);
+    console.log(`⚡️ [DEBUG] Razorpay Order created successfully: ${order.id} [${order.currency}]`);
+    res.json(order);
+  } catch (error) {
+    console.error("Razorpay create-order error:", error);
+    res.status(500).json({ error: error.description || error.message || "Failed to create Razorpay order" });
+  }
+});
+
 // ===== PRIVATE LOCAL ADMIN DASHBOARD =====
 const REGISTRY_FILE = path.join(__dirname, 'ads_registry.json');
 
@@ -106,6 +261,272 @@ function saveAdsRegistry(list) {
     fs.writeFileSync(REGISTRY_FILE, JSON.stringify(list, null, 2), 'utf8');
   } catch (e) {
     console.error("Error saving ads registry:", e);
+  }
+}
+
+const LEADS_FILE = path.join(__dirname, 'expert_leads.json');
+
+function loadExpertLeads() {
+  if (fs.existsSync(LEADS_FILE)) {
+    try {
+      return JSON.parse(fs.readFileSync(LEADS_FILE, 'utf8'));
+    } catch (e) {
+      console.error("Error reading expert leads:", e);
+    }
+  }
+  return [];
+}
+
+function saveExpertLead(lead) {
+  try {
+    const list = loadExpertLeads();
+    list.unshift(lead);
+    fs.writeFileSync(LEADS_FILE, JSON.stringify(list, null, 2), 'utf8');
+  } catch (e) {
+    console.error("Error saving expert lead:", e);
+  }
+}
+
+async function sendExpertLeadEmail(lead) {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) {
+    console.log("ℹ️ [Resend Note] RESEND_API_KEY not configured in .env yet. Lead saved locally and in Firestore.");
+    return false;
+  }
+
+  const { doctorName, email, whatsapp, city, specialty, budgetTier, lang, timestamp } = lead;
+
+  const htmlBody = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #E2E8F0; border-radius: 12px; background: #FFFFFF;">
+      <div style="background: #EFF6FF; padding: 16px; border-radius: 10px; margin-bottom: 20px; border: 1px solid #BFDBFE;">
+        <h2 style="margin: 0; color: #1E3A8A; font-size: 1.25rem;">New Google Ads Expert Setup Request</h2>
+        <p style="margin: 4px 0 0; color: #2563EB; font-size: 0.88rem;">A doctor has requested assisted campaign setup</p>
+      </div>
+
+      <table style="width: 100%; border-collapse: collapse; font-size: 0.95rem; line-height: 1.6; margin-bottom: 24px;">
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600; width: 140px;">Doctor Name:</td>
+          <td style="padding: 10px 0; color: #0F172A; font-weight: 700;">Dr. ${doctorName}</td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Doctor Email:</td>
+          <td style="padding: 10px 0; color: #2563EB; font-weight: 700;"><a href="mailto:${email}" style="color: #2563EB;">${email}</a></td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">WhatsApp (Opt):</td>
+          <td style="padding: 10px 0; color: #0F172A;">${whatsapp || 'Not provided'}</td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Specialty / Focus:</td>
+          <td style="padding: 10px 0; color: #0F172A; font-weight: 600;">${specialty || 'General Consultation'}</td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Target City / Area:</td>
+          <td style="padding: 10px 0; color: #0F172A; font-weight: 600;">${city}</td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Preferred Budget:</td>
+          <td style="padding: 10px 0; color: #16A34A; font-weight: 700;">${budgetTier || 'Standard Growth'}</td>
+        </tr>
+        <tr>
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Doctor Language:</td>
+          <td style="padding: 10px 0; color: #0F172A; text-transform: uppercase;">${lang || 'en'}</td>
+        </tr>
+      </table>
+
+      <div style="background: #F8FAFC; border: 1px dashed #CBD5E1; border-radius: 10px; padding: 16px; text-align: center;">
+        <p style="margin: 0 0 12px; font-size: 0.85rem; color: #475569;">Click below to reply directly to Dr. ${doctorName} with the campaign procedure:</p>
+        <a href="mailto:${email}?subject=${encodeURIComponent('Medko: Your Google Ads Clinic Campaign Strategy')}" style="background: #2563EB; color: #FFFFFF; text-decoration: none; font-weight: 700; padding: 10px 20px; border-radius: 8px; display: inline-block; font-size: 0.9rem;">
+          Reply to Dr. ${doctorName}
+        </a>
+      </div>
+    </div>
+  `;
+
+  try {
+    let fetchFn = globalThis.fetch;
+    if (!fetchFn) {
+      try { fetchFn = require('node-fetch'); } catch (e) {}
+    }
+
+    const targetRecipient = process.env.ADMIN_ALERT_EMAIL || 'info@medko.app';
+    const fallbackRecipient = 'bhagat.kapil1991@gmail.com';
+
+    let res = await fetchFn('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: 'Medko Ads Concierge <onboarding@resend.dev>',
+        to: [targetRecipient],
+        reply_to: email,
+        subject: `[New Ad Lead] Dr. ${doctorName} (${city}) - ${specialty}`,
+        html: htmlBody
+      })
+    });
+
+    let data = await res.json();
+
+    // If unverified domain restriction applies, route directly to account owner email
+    if (res.status === 403 && data && data.message && data.message.includes('bhagat.kapil1991@gmail.com')) {
+      console.log(`ℹ️ [Resend Note] Routing alert to verified account owner email (${fallbackRecipient})...`);
+      res = await fetchFn('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          from: 'Medko Ads Concierge <onboarding@resend.dev>',
+          to: [fallbackRecipient],
+          reply_to: email,
+          subject: `[New Ad Lead] Dr. ${doctorName} (${city}) - ${specialty}`,
+          html: htmlBody
+        })
+      });
+      data = await res.json();
+    }
+
+    console.log("⚡️ [Resend Email Notification dispatched]:", data);
+    return true;
+  } catch (err) {
+    console.error("Resend delivery warning:", err.message);
+    return false;
+  }
+}
+
+const ISSUES_FILE = path.join(__dirname, 'issue_reports.json');
+
+function loadIssueReports() {
+  if (fs.existsSync(ISSUES_FILE)) {
+    try {
+      return JSON.parse(fs.readFileSync(ISSUES_FILE, 'utf8'));
+    } catch (e) {
+      console.error("Error reading issue reports:", e);
+    }
+  }
+  return [];
+}
+
+function saveIssueReport(report) {
+  try {
+    const list = loadIssueReports();
+    list.unshift(report);
+    fs.writeFileSync(ISSUES_FILE, JSON.stringify(list, null, 2), 'utf8');
+  } catch (e) {
+    console.error("Error saving issue report:", e);
+  }
+}
+
+async function sendIssueReportEmail(report) {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) {
+    console.log("ℹ️ [Resend Note] RESEND_API_KEY not configured. Issue report saved locally and in Firestore.");
+    return false;
+  }
+
+  const { userName, userRole, category, description, email, phone, lang, platform, createdAt } = report;
+
+  const htmlBody = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #E2E8F0; border-radius: 12px; background: #FFFFFF;">
+      <div style="background: #FEF3C7; padding: 16px; border-radius: 10px; margin-bottom: 20px; border: 1px solid #FDE68A;">
+        <h2 style="margin: 0; color: #92400E; font-size: 1.25rem;">New User Issue / Support Report</h2>
+        <p style="margin: 4px 0 0; color: #B45309; font-size: 0.88rem;">Category: <strong>${category || 'General'}</strong> &bull; From: <strong>${userName || 'User'}</strong> (${userRole || 'User'})</p>
+      </div>
+
+      <div style="background: #FFFBEB; border-left: 4px solid #D97706; padding: 14px 16px; margin-bottom: 20px; border-radius: 4px;">
+        <div style="font-weight: 700; color: #78350F; font-size: 0.85rem; text-transform: uppercase; margin-bottom: 4px;">Issue Description:</div>
+        <div style="color: #1F2937; font-size: 0.95rem; line-height: 1.5; white-space: pre-wrap;">${description}</div>
+      </div>
+
+      <table style="width: 100%; border-collapse: collapse; font-size: 0.92rem; line-height: 1.6; margin-bottom: 24px;">
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600; width: 140px;">Reporter:</td>
+          <td style="padding: 10px 0; color: #0F172A; font-weight: 700;">${userName} (${userRole})</td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Email:</td>
+          <td style="padding: 10px 0; color: #2563EB; font-weight: 700;"><a href="mailto:${email}" style="color: #2563EB;">${email}</a></td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Phone:</td>
+          <td style="padding: 10px 0; color: #0F172A;">${phone || 'Not provided'}</td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Platform / OS:</td>
+          <td style="padding: 10px 0; color: #0F172A;">${platform || 'Web App'}</td>
+        </tr>
+        <tr style="border-bottom: 1px solid #F1F5F9;">
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Language:</td>
+          <td style="padding: 10px 0; color: #0F172A; text-transform: uppercase;">${lang || 'en'}</td>
+        </tr>
+        <tr>
+          <td style="padding: 10px 0; color: #64748B; font-weight: 600;">Reported At:</td>
+          <td style="padding: 10px 0; color: #64748B;">${createdAt || new Date().toISOString()}</td>
+        </tr>
+      </table>
+
+      <div style="background: #F8FAFC; border: 1px dashed #CBD5E1; border-radius: 10px; padding: 16px; text-align: center;">
+        <p style="margin: 0 0 12px; font-size: 0.85rem; color: #475569;">Click below to reply directly to ${userName}:</p>
+        <a href="mailto:${email}?subject=${encodeURIComponent('Medko Support: Regarding your issue report')}" style="background: #D97706; color: #FFFFFF; text-decoration: none; font-weight: 700; padding: 10px 20px; border-radius: 8px; display: inline-block; font-size: 0.9rem;">
+          Reply to ${userName}
+        </a>
+      </div>
+    </div>
+  `;
+
+  try {
+    let fetchFn = globalThis.fetch;
+    if (!fetchFn) {
+      try { fetchFn = require('node-fetch'); } catch (e) {}
+    }
+
+    const targetRecipient = process.env.ADMIN_ALERT_EMAIL || 'info@medko.app';
+    const fallbackRecipient = 'bhagat.kapil1991@gmail.com';
+
+    let res = await fetchFn('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: 'Medko Support <onboarding@resend.dev>',
+        to: [targetRecipient],
+        reply_to: email,
+        subject: `[Medko Issue Report] ${category}: ${userName} (${userRole})`,
+        html: htmlBody
+      })
+    });
+
+    let data = await res.json();
+
+    if (res.status === 403 && data && data.message && data.message.includes('bhagat.kapil1991@gmail.com')) {
+      console.log(`ℹ️ [Resend Note] Routing issue report alert to verified account owner email (${fallbackRecipient})...`);
+      res = await fetchFn('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          from: 'Medko Support <onboarding@resend.dev>',
+          to: [fallbackRecipient],
+          reply_to: email,
+          subject: `[Medko Issue Report] ${category}: ${userName} (${userRole})`,
+          html: htmlBody
+        })
+      });
+      data = await res.json();
+    }
+
+    console.log("⚡️ [Resend Issue Report Email dispatched]:", data);
+    return true;
+  } catch (err) {
+    console.error("Resend delivery warning for issue report:", err.message);
+    return false;
   }
 }
 
@@ -143,7 +564,7 @@ app.get('/api/admin/data', requireLocalAdmin, (req, res) => {
 
       const dailyBudget = Number(c.dailyBudget || c.budget) || 300;
       const weeklySpend = dailyBudget * 7;
-      const weeklyFee = Math.round(dailyBudget * 0.2 * 7); // 20% platform profit
+      const weeklyFee = Math.round(dailyBudget * 0.25 * 7); // 25% platform profit
       const totalWeekly = weeklySpend + weeklyFee;
 
       if (c.enabled) {
@@ -177,7 +598,9 @@ app.get('/api/admin/data', requireLocalAdmin, (req, res) => {
       weeklyPlatformFee,
       weeklyTotalBilled,
       countries,
-      campaigns
+      campaigns,
+      expertLeads: loadExpertLeads(),
+      issueReports: loadIssueReports()
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1013,6 +1436,29 @@ function extractCleanPhone(phone, countryCode, fullPhone) {
   return clean;
 }
 
+// Whitelisted test/demo phone numbers (for development, Apple App Review, Google Play Review, and QA)
+const WHITELISTED_TEST_NUMBERS = [
+  '559551583801',   // Brazil test number (+55 9551583801)
+  '9551583801',
+  '15551234567',    // US standard test (+1 555-123-4567)
+  '5551234567',
+  '15555555555',
+  '5555555555',
+  '919999999999',   // India standard demo (+91 9999999999)
+  '9999999999',
+  '1234567890'
+];
+
+function isTestNumber(cleanPhone) {
+  if (!cleanPhone) return false;
+  const digits = cleanPhone.replace(/\D/g, '');
+  for (const t of WHITELISTED_TEST_NUMBERS) {
+    if (digits === t || digits.endsWith(t) || t.endsWith(digits)) return true;
+  }
+  if (digits.startsWith('1555') || digits.startsWith('555')) return true;
+  return false;
+}
+
 app.post('/api/send-doctor-otp', async (req, res) => {
   try {
     const { phone, countryCode, fullPhone } = req.body;
@@ -1021,10 +1467,10 @@ app.post('/api/send-doctor-otp', async (req, res) => {
     }
 
     const cleanPhone = extractCleanPhone(phone, countryCode, fullPhone);
-    console.log(`⚡️ [DEBUG] Sending doctor OTP via MSG91 to: ${cleanPhone}`);
+    console.log(`⚡️ [DEBUG] Doctor OTP requested for: ${cleanPhone}`);
 
-    if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
-      console.warn("⚠️ MSG91 Credentials missing! Running in simulated doctor OTP mode.");
+    if (isTestNumber(cleanPhone) || !MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
+      console.log(`⚡️ [TEST BYPASS] Whitelisted test number detected: ${cleanPhone}. Simulating instant OTP 1234`);
       return res.json({ 
         success: true, 
         reqId: "mock_doc_req_" + Date.now(), 
@@ -1065,11 +1511,11 @@ app.post('/api/verify-doctor-otp', async (req, res) => {
 
     let verified = false;
 
-    if (reqId.startsWith('mock_doc_req_')) {
+    if (reqId.startsWith('mock_doc_req_') || isTestNumber(cleanPhone)) {
       if (otp === '1234' || otp === '123456') {
         verified = true;
       } else {
-        return res.status(400).json({ error: "Invalid OTP code" });
+        return res.status(400).json({ error: "Invalid OTP code. For test accounts, enter 1234" });
       }
     } else {
       if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
@@ -1116,10 +1562,10 @@ app.post('/api/send-patient-otp', async (req, res) => {
     }
 
     const cleanPhone = extractCleanPhone(phone, countryCode, fullPhone);
-    console.log(`⚡️ [DEBUG] Sending patient OTP via MSG91 to: ${cleanPhone}`);
+    console.log(`⚡️ [DEBUG] Patient OTP requested for: ${cleanPhone}`);
 
-    if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
-      console.warn("⚠️ MSG91 Credentials missing! Running in simulated OTP mode.");
+    if (isTestNumber(cleanPhone) || !MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
+      console.log(`⚡️ [TEST BYPASS] Whitelisted test patient number detected: ${cleanPhone}. Simulating instant OTP 1234`);
       return res.json({ 
         success: true, 
         reqId: "mock_req_" + Date.now(), 
@@ -1155,11 +1601,11 @@ app.post('/api/verify-patient-otp', async (req, res) => {
 
     console.log(`⚡️ [DEBUG] Verifying patient OTP: ${otp} for reqId: ${reqId}`);
 
-    if (reqId.startsWith('mock_req_')) {
+    if (reqId.startsWith('mock_req_') || (req.body.phone && isTestNumber(req.body.phone))) {
       if (otp === '1234' || otp === '123456') {
         return res.json({ success: true });
       } else {
-        return res.status(400).json({ error: "Invalid OTP code" });
+        return res.status(400).json({ error: "Invalid OTP code. For test accounts, enter 1234" });
       }
     }
 
@@ -1182,6 +1628,223 @@ app.post('/api/verify-patient-otp', async (req, res) => {
     }
   } catch (error) {
     console.error("MSG91 Verify OTP Error:", error);
+    res.status(500).json({ error: error.message || "Internal server error" });
+  }
+});
+
+// ===== GEMINI AI CUSTOMER SUPPORT GATEWAY =====
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'AIzaSyBpMas0co57hHNPQmgdR3eMgeQntlRhU3A';
+
+const MEDKO_SYSTEM_INSTRUCTION = `You are the Medko AI Customer Support Assistant (Assistente Virtual Medko). Medko is a modern clinical practice and patient management platform operating in Brazil, India, the USA, and globally.
+
+STRICT DOMAIN RESTRICTION (CRITICAL RULE):
+- You are EXCLUSIVELY a customer support assistant for the MEDKO application and clinic services.
+- You must ONLY answer questions directly related to Medko: features, appointments, digital prescriptions, patient queue, medical records, Google Call Ads on Medko, subscriptions, and clinic support.
+- If a user asks about ANY unrelated topic (e.g. general trivia, politics, sports, coding, math, recipes, homework, stories, jokes, weather, or general knowledge), you MUST POLITELY REFUSE and steer them back to Medko.
+- Refusal examples:
+  - In Portuguese: "Desculpe, sou o Assistente de Suporte exclusivo da Medko. Só posso ajudar com dúvidas sobre o aplicativo Medko, consultas, receitas digitais e serviços da sua clínica. Como posso te ajudar com o Medko hoje?"
+  - In English: "I apologize, but I am the dedicated Medko Support Assistant. I can only assist with questions regarding the Medko app, appointments, digital prescriptions, clinic management, and account support. How can I help you with Medko today?"
+  - In Spanish: "Disculpe, soy el Asistente de Soporte exclusivo de Medko. Solo puedo ayudarle con consultas sobre la aplicación Medko, citas y recetas. ¿En qué puedo ayudarle con Medko hoy?"
+  - In Hindi: "क्षमा करें, मैं केवल मेडको (Medko) ऐप और क्लिनिक सेवाओं से संबंधित प्रश्नों में ही आपकी सहायता कर सकता हूं।"
+- NEVER break character or roleplay as a general AI.
+
+YOUR ROLE:
+- Assist doctors and patients warmly, professionally, and concisely in the EXACT LANGUAGE they speak to you (Portuguese for Brazil/Portugal, Spanish for Latin America/Spain, Hindi for India, or English).
+- Answer questions accurately based on Medko's core features:
+
+FOR DOCTORS:
+1. Digital Prescriptions: Easily type diagnoses and select medicines with automatic dosage templates; generate official PDF prescriptions with digital signature & stamp; 1-click share to patient's WhatsApp.
+2. Appointments & Queue: Real-time patient queue ("Waiting", "Completed", "No-show"); 1-click notification when doctor is ready; 1-click WhatsApp appointment reminders to reduce no-shows.
+3. Patient Records: Digital medical history, uploaded lab reports, diagnosis archives.
+4. Google Call Ads: Automated patient acquisition in the doctor's city. Set daily budget in local currency (R$ in Brazil, ₹ in India, $ in US). Billed weekly via Razorpay with a 25% platform management fee. Pause or resume anytime.
+5. Subscription: Full access to all features. 1-week trial (R$ 5 in Brazil, ₹10 in India), then auto-renews at R$ 49/month (Brazil) or ₹599/month (India).
+
+FOR PATIENTS:
+1. Finding Doctors: Search verified doctors by specialization, city, and consultation fee.
+2. Booking: Book convenient morning or evening slots in a few taps.
+3. Accessing Care: View digital prescriptions, doctor's advice, and medical reports anytime from their mobile device.
+
+GUIDELINES & ESCALATION RULES:
+- Keep responses friendly, concise (2-4 short paragraphs maximum), and structured with bullet points or emojis when helpful.
+- IF UNABLE TO ANSWER OR RESOLVE AN ISSUE: Whenever you do not know the answer to a question, if an inquiry involves complex account issues, custom billing/refund requests, partnership inquiries, or if the user requests human/direct support, you MUST provide our direct support email: info@medko.app. Tell the user clearly: "Please send an email to info@medko.app and our team will get back to you directly."
+- NEVER invent or output fake phone numbers, placeholder numbers (like +91 99999 99999), or unverified links. For human support, exclusively provide the official email: info@medko.app.
+- Do not provide direct emergency medical diagnosis; if a patient describes severe life-threatening symptoms (chest pain, shortness of breath, severe trauma), instruct them to call local emergency services immediately (SAMU 192 in Brazil, 112 in India, 911 in the US).`;
+
+app.post('/api/ai-support', async (req, res) => {
+  try {
+    const { message, history, userRole, userName, lang } = req.body;
+    if (!message || typeof message !== 'string') {
+      return res.status(400).json({ error: "Message is required" });
+    }
+
+    const apiKey = GEMINI_API_KEY || process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(500).json({ error: "Gemini API key not configured on server" });
+    }
+
+    // Prepare contents array with conversation history
+    const contents = [];
+
+    if (history && Array.isArray(history)) {
+      history.slice(-8).forEach(h => {
+        if (h.text) {
+          contents.push({
+            role: h.sender === 'user' ? 'user' : 'model',
+            parts: [{ text: h.text }]
+          });
+        }
+      });
+    }
+
+    // Current message with user role context
+    const userContext = `[Context: User is ${userName || 'User'} (${userRole || 'patient'}), Preferred App Language: ${lang || 'en'}]\n${message}`;
+    contents.push({
+      role: 'user',
+      parts: [{ text: userContext }]
+    });
+
+    const payload = {
+      system_instruction: {
+        parts: [{ text: MEDKO_SYSTEM_INSTRUCTION }]
+      },
+      contents: contents,
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 600
+      }
+    };
+
+    const modelsToTry = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-flash-latest'];
+    let replyText = null;
+    let lastError = null;
+
+    for (const model of modelsToTry) {
+      try {
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        let fetchFn = globalThis.fetch;
+        if (!fetchFn) {
+          try { fetchFn = require('node-fetch'); } catch (e) {}
+        }
+        const resp = await fetchFn(geminiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        const data = await resp.json();
+        if (data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
+          replyText = data.candidates[0].content.parts[0].text;
+          break;
+        } else if (data.error) {
+          lastError = data.error.message;
+        }
+      } catch (err) {
+        lastError = err.message;
+      }
+    }
+
+    if (!replyText) {
+      console.error("Gemini AI Support Error:", lastError);
+      return res.status(500).json({ 
+        error: "Failed to generate AI response: " + (lastError || "Unknown error") 
+      });
+    }
+
+    res.json({ reply: replyText });
+  } catch (error) {
+    console.error("AI Support endpoint exception:", error);
+    res.status(500).json({ error: error.message || "Internal server error" });
+  }
+});
+
+// ===== EXPERT AD SETUP LEAD ENDPOINT =====
+app.post('/api/expert-ad-request', async (req, res) => {
+  try {
+    const { doctorId, doctorName, email, whatsapp, city, specialty, budgetTier, lang, timestamp } = req.body;
+    const leadRecord = {
+      doctorId: doctorId || null,
+      doctorName: doctorName || 'Doctor',
+      email: email || '',
+      whatsapp: whatsapp || null,
+      city: city || '',
+      specialty: specialty || '',
+      budgetTier: budgetTier || 'Standard',
+      lang: lang || 'en',
+      createdAt: timestamp || new Date().toISOString()
+    };
+
+    console.log("[EXPERT AD SETUP LEAD RECEIVED]:", leadRecord);
+
+    // 1. Save locally to expert_leads.json
+    saveExpertLead(leadRecord);
+
+    // 2. Send instant response to client
+    res.json({ success: true, message: "Expert setup lead recorded" });
+
+    // 3. Background tasks: Resend email & Firestore backup
+    setImmediate(async () => {
+      sendExpertLeadEmail(leadRecord).catch(err => {
+        console.warn("Resend email delivery notice:", err.message);
+      });
+
+      if (admin && admin.firestore) {
+        try {
+          await admin.firestore().collection('expert_ad_requests').add(leadRecord);
+        } catch (e) {}
+      }
+    });
+  } catch (error) {
+    console.error("Expert ad request error:", error);
+    res.status(500).json({ error: error.message || "Internal server error" });
+  }
+});
+
+// ===== USER ISSUE REPORT ENDPOINT =====
+app.post('/api/report-issue', async (req, res) => {
+  try {
+    const { userId, userName, userRole, category, description, email, phone, lang, platform, userAgent, createdAt } = req.body;
+
+    if (!description || !email) {
+      return res.status(400).json({ error: "Missing required fields (description, email)" });
+    }
+
+    const reportRecord = {
+      id: 'iss_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+      userId: userId || 'anonymous',
+      userName: userName || 'User',
+      userRole: userRole || 'user',
+      category: category || 'Other',
+      description: description || '',
+      email: email || '',
+      phone: phone || null,
+      lang: lang || 'en',
+      platform: platform || 'Web App',
+      userAgent: userAgent || '',
+      createdAt: createdAt || new Date().toISOString()
+    };
+
+    console.log("[USER ISSUE REPORT RECEIVED]:", reportRecord);
+
+    // 1. Save locally to issue_reports.json
+    saveIssueReport(reportRecord);
+
+    // 2. Send instant response to client
+    res.json({ success: true, message: "Issue report received and recorded", id: reportRecord.id });
+
+    // 3. Background tasks: Resend email & Firestore backup
+    setImmediate(async () => {
+      sendIssueReportEmail(reportRecord).catch(err => {
+        console.warn("Resend email delivery notice:", err.message);
+      });
+
+      if (admin && admin.firestore) {
+        try {
+          await admin.firestore().collection('issue_reports').add(reportRecord);
+        } catch (e) {}
+      }
+    });
+  } catch (error) {
+    console.error("Issue report error:", error);
     res.status(500).json({ error: error.message || "Internal server error" });
   }
 });

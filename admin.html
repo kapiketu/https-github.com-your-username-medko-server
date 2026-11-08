@@ -7,6 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://unpkg.com/lucide@latest"></script>
   <style>
     :root {
       --bg: #0F172A;
@@ -22,26 +23,27 @@
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Plus Jakarta Sans', sans-serif; }
     body { background-color: var(--bg); color: var(--text); padding: 24px; min-height: 100vh; }
     .container { max-width: 1200px; margin: 0 auto; }
+    [data-lucide] { vertical-align: middle; stroke-width: 2px; }
     
     /* Top Header */
     .header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 24px; border-bottom: 1px solid var(--border); margin-bottom: 24px; }
     .header h1 { font-size: 1.5rem; font-weight: 800; display: flex; align-items: center; gap: 10px; }
-    .header .badge-local { background: rgba(16, 185, 129, 0.15); color: var(--success); border: 1px solid rgba(16, 185, 129, 0.3); font-size: 0.75rem; font-weight: 700; padding: 4px 10px; border-radius: 20px; }
-    .btn-refresh { background: #334155; color: #fff; border: 1px solid #475569; padding: 8px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; transition: all 0.2s; font-size: 0.85rem; }
+    .header .badge-local { background: rgba(16, 185, 129, 0.15); color: var(--success); border: 1px solid rgba(16, 185, 129, 0.3); font-size: 0.75rem; font-weight: 700; padding: 4px 10px; border-radius: 20px; display: inline-flex; align-items: center; gap: 4px; }
+    .btn-refresh { background: #334155; color: #fff; border: 1px solid #475569; padding: 8px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; transition: all 0.2s; font-size: 0.85rem; display: inline-flex; align-items: center; gap: 6px; }
     .btn-refresh:hover { background: #475569; }
 
     /* KPI Grid */
     .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 28px; }
     .kpi-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; padding: 20px; position: relative; overflow: hidden; }
     .kpi-card.highlight { border-color: rgba(16, 185, 129, 0.4); background: linear-gradient(135deg, #1E293B 0%, #064E3B 100%); }
-    .kpi-title { font-size: 0.8rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; }
+    .kpi-title { font-size: 0.8rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; display: flex; align-items: center; gap: 6px; }
     .kpi-value { font-size: 2rem; font-weight: 800; color: #fff; margin-bottom: 6px; }
     .kpi-sub { font-size: 0.75rem; color: var(--text-muted); }
 
     /* Tables & Cards */
     .section-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; padding: 24px; margin-bottom: 24px; }
     .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
-    .section-title { font-size: 1.1rem; font-weight: 700; }
+    .section-title { font-size: 1.1rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
 
     table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; }
     th { padding: 12px 14px; background: rgba(0,0,0,0.2); color: var(--text-muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid var(--border); }
@@ -62,7 +64,7 @@
     .country-pill { display: inline-flex; align-items: center; gap: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); padding: 8px 14px; border-radius: 10px; font-size: 0.85rem; margin-right: 8px; margin-bottom: 8px; }
 
     /* Notice Box */
-    .callout { background: rgba(59, 130, 246, 0.1); border-left: 4px solid var(--primary); padding: 14px 16px; border-radius: 0 8px 8px 0; font-size: 0.85rem; line-height: 1.5; color: #CBD5E1; margin-top: 16px; }
+    .callout { background: rgba(59, 130, 246, 0.1); border-left: 4px solid var(--primary); padding: 14px 16px; border-radius: 0 8px 8px 0; font-size: 0.85rem; line-height: 1.5; color: #CBD5E1; margin-top: 16px; display: flex; align-items: flex-start; gap: 8px; }
   </style>
 </head>
 <body>
@@ -72,11 +74,11 @@
     <!-- Header -->
     <div class="header">
       <div>
-        <h1>🛡️ Medko Admin Command Center <span class="badge-local">🔒 LOCAL ONLY</span></h1>
+        <h1><i data-lucide="shield-check" style="width:26px;height:26px;color:#10B981"></i> Medko Admin Command Center <span class="badge-local"><i data-lucide="lock" style="width:12px;height:12px"></i> LOCAL ONLY</span></h1>
         <p style="font-size:0.8rem; color:var(--text-muted); margin-top:4px;">Private Administrative Console • Direct Financial & Campaign Control</p>
       </div>
       <div>
-        <button class="btn-refresh" onclick="loadAdminData()">🔄 Refresh Data</button>
+        <button class="btn-refresh" onclick="loadAdminData()"><i data-lucide="refresh-cw" style="width:14px;height:14px"></i> Refresh Data</button>
       </div>
     </div>
 
@@ -84,37 +86,51 @@
     <div class="kpi-grid">
       <!-- 1. Money to Keep (Your Profit) -->
       <div class="kpi-card highlight">
-        <div class="kpi-title">💵 Your 20% Net Profit (Keep)</div>
+        <div class="kpi-title"><i data-lucide="wallet" style="width:15px;height:15px;color:#34D399"></i> Your 25% Net Profit (Keep)</div>
         <div class="kpi-value" id="kpi-profit">₹0</div>
         <div class="kpi-sub">Your pure weekly platform profit from ads</div>
       </div>
 
       <!-- 2. Google Ad Spend -->
       <div class="kpi-card">
-        <div class="kpi-title">📢 Google Ads Budget</div>
+        <div class="kpi-title"><i data-lucide="megaphone" style="width:15px;height:15px;color:#60A5FA"></i> Google Ads Budget</div>
         <div class="kpi-value" id="kpi-spend">₹0</div>
         <div class="kpi-sub">Total ad spend running on Google Search</div>
       </div>
 
       <!-- 3. Total Billed -->
       <div class="kpi-card">
-        <div class="kpi-title">💳 Total Weekly Billed</div>
+        <div class="kpi-title"><i data-lucide="credit-card" style="width:15px;height:15px;color:#A78BFA"></i> Total Weekly Billed</div>
         <div class="kpi-value" id="kpi-billed">₹0</div>
         <div class="kpi-sub">Total collected from all doctors via Razorpay</div>
       </div>
 
       <!-- 4. Active Campaigns -->
       <div class="kpi-card">
-        <div class="kpi-title">👨‍⚕️ Doctors Running Ads</div>
+        <div class="kpi-title"><i data-lucide="stethoscope" style="width:15px;height:15px;color:#38BDF8"></i> Doctors Running Ads</div>
         <div class="kpi-value" id="kpi-active-docs">0</div>
         <div class="kpi-sub"><span id="kpi-total-docs">0</span> total registered doctors</div>
+      </div>
+
+      <!-- 5. Expert Inquiries -->
+      <div class="kpi-card" style="border-color: rgba(59, 130, 246, 0.4);">
+        <div class="kpi-title"><i data-lucide="mail" style="width:15px;height:15px;color:#60A5FA"></i> Expert Setup Inquiries</div>
+        <div class="kpi-value" id="kpi-expert-leads" style="color: #60A5FA;">0</div>
+        <div class="kpi-sub">White-glove assisted ad requests</div>
+      </div>
+
+      <!-- 6. Issue Reports & Feedback -->
+      <div class="kpi-card" style="border-color: rgba(245, 158, 11, 0.4);">
+        <div class="kpi-title"><i data-lucide="life-buoy" style="width:15px;height:15px;color:#FBBF24"></i> User Issue Reports</div>
+        <div class="kpi-value" id="kpi-issue-reports" style="color: #FBBF24;">0</div>
+        <div class="kpi-sub">Bug reports & user support requests</div>
       </div>
     </div>
 
     <!-- Active Ads Campaign Table -->
     <div class="section-card">
       <div class="section-header">
-        <div class="section-title">📣 Active Doctor Google Call Ads</div>
+        <div class="section-title"><i data-lucide="megaphone" style="width:18px;height:18px;color:#60A5FA"></i> Active Doctor Google Call Ads</div>
         <div style="font-size:0.8rem; color:var(--text-muted);">Real-time campaigns & instant manual overrides</div>
       </div>
 
@@ -127,7 +143,7 @@
               <th>Doctor Direct Contact</th>
               <th>Daily Budget</th>
               <th>Weekly Total</th>
-              <th>Your 20% Cut</th>
+              <th>Your 25% Cut</th>
               <th>Status</th>
               <th>Actions / Override</th>
             </tr>
@@ -139,13 +155,93 @@
       </div>
 
       <div class="callout">
-        💡 <strong>Manual Override & Doctor White-Glove Support:</strong> If a doctor's campaign needs tweaking, or if an ad needs manual review, click <strong>"WhatsApp"</strong> or <strong>"Call"</strong> to contact the doctor directly. You can also pause their campaign with 1 click above or in your master <strong>Google Ads Manager (MCC)</strong> at <code>ads.google.com</code>.
+        <i data-lucide="info" style="width:18px;height:18px;color:#3B82F6;flex-shrink:0;"></i>
+        <div>
+          <strong>Manual Override & Doctor White-Glove Support:</strong> If a doctor's campaign needs tweaking, or if an ad needs manual review, click <strong>"WhatsApp"</strong> or <strong>"Call"</strong> to contact the doctor directly. You can also pause their campaign with 1 click above or in your master <strong>Google Ads Manager (MCC)</strong> at <code>ads.google.com</code>.
+        </div>
+      </div>
+    </div>
+
+    <!-- Expert Setup Inquiries (White-Glove Leads) -->
+    <div class="section-card" style="border-color: rgba(59, 130, 246, 0.4);">
+      <div class="section-header">
+        <div>
+          <div class="section-title"><i data-lucide="mail" style="width:18px;height:18px;color:#60A5FA"></i> Google Ads Expert Inquiries (White-Glove Leads)</div>
+          <div style="font-size:0.8rem; color:var(--text-muted); margin-top:2px;">Doctors requesting assisted campaign setup • Click to reply with pre-composed instructions</div>
+        </div>
+        <span id="expert-leads-badge" class="badge-status badge-active" style="background:rgba(59,130,246,0.15); color:#60A5FA; border-color:rgba(59,130,246,0.3);">0 Leads</span>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Doctor Name</th>
+              <th>Email</th>
+              <th>WhatsApp</th>
+              <th>City / Area</th>
+              <th>Specialty / Focus</th>
+              <th>Budget Tier</th>
+              <th>Lang</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="expert-leads-table-body">
+            <tr><td colspan="9" style="text-align:center; padding:30px; color:var(--text-muted);">Loading inquiries...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout" style="border-left-color: #3B82F6; background: rgba(59, 130, 246, 0.1);">
+        <i data-lucide="info" style="width:18px;height:18px;color:#3B82F6;flex-shrink:0;"></i>
+        <div>
+          <strong>Zero-Stress Communication:</strong> Click <strong>"Reply"</strong> to open your email with a ready-to-send setup procedure automatically drafted in the doctor's language (Portuguese or English). No phone call or live translation needed!
+        </div>
+      </div>
+    </div>
+
+    <!-- User Issue Reports & Support Inbox -->
+    <div class="section-card" style="border-color: rgba(245, 158, 11, 0.4);">
+      <div class="section-header">
+        <div>
+          <div class="section-title"><i data-lucide="life-buoy" style="width:18px;height:18px;color:#F59E0B"></i> User Issue Reports & Support Inbox</div>
+          <div style="font-size:0.8rem; color:var(--text-muted); margin-top:2px;">In-app bug reports & support tickets from Doctors & Patients • 1-click reply in user's language</div>
+        </div>
+        <span id="issue-reports-badge" class="badge-status badge-paused" style="background:rgba(245,158,11,0.15); color:#FBBF24; border-color:rgba(245,158,11,0.3);">0 Reports</span>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>User</th>
+              <th>Role</th>
+              <th>Category</th>
+              <th>Issue Description</th>
+              <th>Platform / Lang</th>
+              <th>Contact</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="issue-reports-table-body">
+            <tr><td colspan="8" style="text-align:center; padding:30px; color:var(--text-muted);">Loading issue reports...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout" style="border-left-color: #F59E0B; background: rgba(245, 158, 11, 0.1);">
+        <i data-lucide="info" style="width:18px;height:18px;color:#F59E0B;flex-shrink:0;"></i>
+        <div>
+          <strong>1-Click Multilingual Support:</strong> Click <strong>"Reply"</strong> to open your default email client with a personalized response drafted in the user's native language (supporting all 10 languages: English, Portuguese, Spanish, French, German, Arabic, Hindi, Russian, Chinese, Indonesian).
+        </div>
       </div>
     </div>
 
     <!-- Global Demographics -->
     <div class="section-card">
-      <div class="section-title" style="margin-bottom:14px;">🌐 Global Doctor Geographic Breakdown</div>
+      <div class="section-title" style="margin-bottom:14px;"><i data-lucide="globe" style="width:18px;height:18px;color:#38BDF8"></i> Global Doctor Geographic Breakdown</div>
       <div id="countries-list" style="display:flex; flex-wrap:wrap;">
         <span class="country-pill">Loading countries...</span>
       </div>
@@ -156,8 +252,12 @@
   <script>
     async function loadAdminData() {
       try {
-        const res = await fetch('/api/admin/data');
-        if (!res.ok) throw new Error('Failed to load admin data');
+        const apiBase = (location.port === '3000') ? 'http://localhost:5001' : '';
+        const res = await fetch(apiBase + '/api/admin/data').catch(() => null);
+        if (!res || !res.ok) {
+          console.log("ℹ️ [Admin Note] Backend server on port 5001 not connected in static preview.");
+          return;
+        }
         const data = await res.json();
 
         // Populate KPIs
@@ -173,17 +273,17 @@
           tbody.innerHTML = `
             <tr>
               <td colspan="8" style="text-align:center; padding:40px 20px; color:var(--text-muted);">
-                <div style="font-size:2rem; margin-bottom:8px;">📢</div>
+                <div style="display:flex; justify-content:center; margin-bottom:8px; color:#60A5FA;"><i data-lucide="megaphone" style="width:38px;height:38px;"></i></div>
                 <div style="font-weight:700; color:#fff; margin-bottom:4px;">No Active Ad Campaigns</div>
-                <p style="font-size:0.8rem;">When doctors activate Google Call Ads from their app, their live campaigns, budget, and your 20% profit will appear here in real time.</p>
+                <p style="font-size:0.8rem;">When doctors activate Google Call Ads from their app, their live campaigns, budget, and your 25% profit will appear here in real time.</p>
               </td>
             </tr>
           `;
         } else {
           tbody.innerHTML = data.campaigns.map(c => {
             const statusBadge = c.enabled 
-              ? '<span class="badge-status badge-active">🟢 Running</span>' 
-              : '<span class="badge-status badge-paused">⏸️ Paused</span>';
+              ? '<span class="badge-status badge-active"><i data-lucide="play-circle" style="width:13px;height:13px;"></i> Running</span>' 
+              : '<span class="badge-status badge-paused"><i data-lucide="pause-circle" style="width:13px;height:13px;"></i> Paused</span>';
 
             const cleanPhone = (c.phone || '').replace(/\D/g, '');
             const toggleText = c.enabled ? 'Pause' : 'Resume';
@@ -201,8 +301,8 @@
                 </td>
                 <td>
                   <div style="display:flex; gap:6px;">
-                    ${cleanPhone ? `<a href="tel:${c.phone}" class="action-btn btn-call" title="Call Doctor">📞 Call</a>` : ''}
-                    ${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" class="action-btn btn-wa" title="WhatsApp Doctor">💬 WhatsApp</a>` : ''}
+                    ${cleanPhone ? `<a href="tel:${c.phone}" class="action-btn btn-call" title="Call Doctor"><i data-lucide="phone" style="width:12px;height:12px;"></i> Call</a>` : ''}
+                    ${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" class="action-btn btn-wa" title="WhatsApp Doctor"><i data-lucide="message-circle" style="width:12px;height:12px;"></i> WhatsApp</a>` : ''}
                   </div>
                 </td>
                 <td><strong>₹${c.dailyBudget}</strong>/day</td>
@@ -219,16 +319,191 @@
           }).join('');
         }
 
+        // Populate Expert Leads KPI & Table
+        const expertLeads = data.expertLeads || [];
+        const leadsKpiEl = document.getElementById('kpi-expert-leads');
+        if (leadsKpiEl) leadsKpiEl.textContent = expertLeads.length;
+        const leadsBadgeEl = document.getElementById('expert-leads-badge');
+        if (leadsBadgeEl) leadsBadgeEl.textContent = `${expertLeads.length} Lead${expertLeads.length === 1 ? '' : 's'}`;
+
+        const leadsTbody = document.getElementById('expert-leads-table-body');
+        if (leadsTbody) {
+          if (expertLeads.length === 0) {
+            leadsTbody.innerHTML = `
+              <tr>
+                <td colspan="9" style="text-align:center; padding:30px 20px; color:var(--text-muted);">
+                  <div style="display:flex; justify-content:center; margin-bottom:8px; color:#60A5FA;"><i data-lucide="inbox" style="width:36px;height:36px;"></i></div>
+                  <div style="font-weight:600; color:#fff; margin-bottom:2px;">No Expert Inquiries Yet</div>
+                  <p style="font-size:0.8rem;">When non-technical doctors click "Request Expert Setup", their requests will appear here instantly.</p>
+                </td>
+              </tr>
+            `;
+          } else {
+            leadsTbody.innerHTML = expertLeads.map(lead => {
+              const dateStr = lead.createdAt ? new Date(lead.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Recent';
+              const cleanPhone = (lead.whatsapp || '').replace(/\D/g, '');
+              const lang = (lead.lang || 'en').toLowerCase();
+
+              // Pre-composed response in doctor's language
+              let emailSubject = `Medko: Your Google Ads Clinic Campaign Strategy`;
+              let emailBody = `Hello Dr. ${lead.doctorName || 'Doctor'},\n\nWe received your request for assisted Google Ads setup for ${lead.specialty || 'your clinic'} in ${lead.city || 'your area'}.\n\nTo configure your campaign, please reply confirming:\n1. Clinic / Practice Name:\n2. Full Address:\n3. Reception Phone Number for direct calls:\n4. Selected Budget Tier: ${lead.budgetTier || 'Standard'}\n\nOnce confirmed, our team will launch your Google Search Ads within 24 hours.\n\nBest regards,\nMedko Ads Team\ninfo@medko.app`;
+
+              if (lang.startsWith('pt')) {
+                emailSubject = `Configuração da sua Campanha Google Ads - Medko`;
+                emailBody = `Olá Dr(a). ${lead.doctorName || 'Doutor(a)'},\n\nRecebemos sua solicitação para a configuração assistida da sua campanha no Google Ads pela Medko para ${lead.specialty || 'sua clínica'} em ${lead.city || 'sua cidade'}.\n\nPara ativarmos seus anúncios no Google, por favor confirme:\n1. Nome da sua clínica / consultório:\n2. Endereço completo:\n3. Telefone da recepção para chamadas diretas:\n4. Orçamento semanal escolhido: ${lead.budgetTier || 'Padrão'}\n\nAssim que nos responder com esses dados, nossa equipe ativará seus anúncios no Google em até 24 horas.\n\nAtenciosamente,\nEquipe Medko Ads\ninfo@medko.app`;
+              } else if (lang.startsWith('es')) {
+                emailSubject = `Configuración de su Campaña Google Ads - Medko`;
+                emailBody = `Hola Dr(a). ${lead.doctorName || 'Doctor(a)'},\n\nRecibimos su solicitud para la configuración experta de su campaña de Google Ads con Medko para ${lead.specialty || 'su clínica'} en ${lead.city || 'su ciudad'}.\n\nPor favor confirme los siguientes detalles:\n1. Nombre de su clínica:\n2. Dirección completa:\n3. Teléfono de recepción para llamadas:\n4. Presupuesto semanal: ${lead.budgetTier || 'Estándar'}\n\nAtentamente,\nEquipo Medko Ads\ninfo@medko.app`;
+              } else if (lang.startsWith('fr')) {
+                emailSubject = `Medko : Configuration de votre Campagne Google Ads`;
+                emailBody = `Bonjour Dr. ${lead.doctorName || 'Docteur'},\n\nNous avons bien reçu votre demande d'assistance pour votre campagne Google Ads pour ${lead.specialty || 'votre cabinet'} à ${lead.city || 'votre région'}.\n\nPour finaliser la configuration, merci de confirmer par retour d'email :\n1. Nom de votre cabinet / clinique :\n2. Adresse complète :\n3. Numéro de téléphone direct pour les appels des patients :\n4. Budget hebdomadaire sélectionné : ${lead.budgetTier || 'Standard'}\n\nDès réception de ces informations, notre équipe lancera vos annonces Google sous 24 heures.\n\nCordialement,\nL'équipe Medko Ads\ninfo@medko.app`;
+              } else if (lang.startsWith('de')) {
+                emailSubject = `Medko: Einrichtung Ihrer Google Ads Praxiskampagne`;
+                emailBody = `Guten Tag Dr. ${lead.doctorName || 'Arzt'},\n\nwir haben Ihre Anfrage für die betreute Google Ads Kampagneneinrichtung für ${lead.specialty || 'Ihre Praxis'} in ${lead.city || 'Ihrer Region'} erhalten.\n\nBitte bestätigen Sie kurz folgende Angaben:\n1. Praxisname:\n2. Vollständige Adresse:\n3. Telefonnummer der Praxis für Direktanrufe:\n4. Gewähltes wöchentliches Budget: ${lead.budgetTier || 'Standard'}\n\nSobald diese Angaben vorliegen, aktiviert unser Team Ihre Google Anzeigen innerhalb von 24 Stunden.\n\nMit freundlichen Grüßen,\nIhr Medko Ads Team\ninfo@medko.app`;
+              } else if (lang.startsWith('hi')) {
+                emailSubject = `Medko: आपके Google Ads क्लिनिक अभियान की सेटअप प्रक्रिया`;
+                emailBody = `नमस्ते डॉ. ${lead.doctorName || 'डॉक्टर'},\n\nहमें ${lead.city || 'आपके क्षेत्र'} में ${lead.specialty || 'आपके क्लिनिक'} के लिए Google Ads सहायता का आपका अनुरोध प्राप्त हुआ है।\n\nअपने अभियान को सक्रिय करने के लिए कृपया इन विवरणों की पुष्टि करें:\n1. क्लिनिक का नाम:\n2. पूरा पता:\n3. सीधे कॉल के लिए रिसेप्शन फ़ोन नंबर:\n4. चुना गया साप्ताहिक बजट: ${lead.budgetTier || 'स्टैंडर्ड'}\n\nपुष्टि मिलते ही हमारी टीम 24 घंटे के भीतर आपके विज्ञापन Google पर सक्रिय कर देगी।\n\nसादर,\nMedko Ads टीम\ninfo@medko.app`;
+              } else if (lang.startsWith('ar')) {
+                emailSubject = `Medko: إعداد حملة إعلانات Google لعيادتكم`;
+                emailBody = `مرحباً د. ${lead.doctorName || 'الطبيب'},\n\nلقد استلمنا طلبكم للمساعدة في إعداد حملة إعلانات Google لـ ${lead.specialty || 'عيادتكم'} في ${lead.city || 'منطقتكم'}.\n\nلتفعيل الحملة، يرجى الرد بتأكيد البيانات التالية:\n1. اسم العيادة / المركز الطبي:\n2. العنوان الكامل:\n3. رقم هاتف الاستقبال للمكالمات المباشرة:\n4. الميزانية الأسبوعية المختارة: ${lead.budgetTier || 'الأساسية'}\n\nبمجرد التأكيد، سيقوم فريقنا بإطلاق إعلاناتكم على Google خلال 24 ساعة.\n\nمع خالص التحية,\nفريق Medko Ads\ninfo@medko.app`;
+              } else if (lang.startsWith('ru')) {
+                emailSubject = `Medko: Настройка кампании Google Ads для вашей клиники`;
+                emailBody = `Здравствуйте, д-р ${lead.doctorName || 'Коллега'}!\n\nМы получили ваш запрос на профессиональную настройку Google Ads для ${lead.specialty || 'вашей клиники'} в ${lead.city || 'вашем городе'}.\n\nДля запуска кампании подтвердите, пожалуйста:\n1. Название клиники:\n2. Точный адрес:\n3. Номер телефона регистратуры для прямых звонков:\n4. Выбранный недельный бюджет: ${lead.budgetTier || 'Стандарт'}\n\nПосле подтверждения наша команда запустит ваши объявления в Google в течение 24 часов.\n\nС уважением,\nКоманда Medko Ads\ninfo@medko.app`;
+              } else if (lang.startsWith('zh')) {
+                emailSubject = `Medko: 您的 Google Ads 诊所推广配置方案`;
+                emailBody = `您好，${lead.doctorName ? 'Dr. ' + lead.doctorName : '医生'}：\n\n我们已收到您针对位于 ${lead.city || '您所在城市'} 的 ${lead.specialty || '诊所'} 的 Google 推广专属配置申请。\n\n为尽快为您启动推广，请回复确认以下信息：\n1. 诊所 / 医疗机构全称：\n2. 详细地址：\n3. 接收患者直拨电话的前台号码：\n4. 所选每周推广预算：${lead.budgetTier || '标准版'}\n\n确认后，我们的专业团队将在 24 小时内完成配置并在 Google 上线推广。\n\n顺祝商祺，\nMedko Ads 团队\ninfo@medko.app`;
+              } else if (lang.startsWith('id')) {
+                emailSubject = `Medko: Pengaturan Kampanye Google Ads Klinik Anda`;
+                emailBody = `Halo Dr. ${lead.doctorName || 'Dokter'},\n\nKami telah menerima permintaan bantuan pengaturan Google Ads untuk ${lead.specialty || 'klinik Anda'} di ${lead.city || 'wilayah Anda'}.\n\nUntuk memulai kampanye Anda, mohon konfirmasi detail berikut:\n1. Nama Klinik / Praktik:\n2. Alamat Lengkap:\n3. Nomor Telepon Resepsionis untuk panggilan langsung:\n4. Anggaran Mingguan Pilihan: ${lead.budgetTier || 'Standar'}\n\nSetelah dikonfirmasi, tim kami akan meluncurkan iklan Google Anda dalam 24 jam.\n\nSalam hangat,\nTim Medko Ads\ninfo@medko.app`;
+              }
+
+              const mailtoUrl = `mailto:${lead.email}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
+
+              return `
+                <tr>
+                  <td style="color:var(--text-muted); font-size:0.75rem;">${dateStr}</td>
+                  <td><strong>Dr. ${lead.doctorName || 'Doctor'}</strong></td>
+                  <td><a href="mailto:${lead.email}" style="color:#60A5FA; text-decoration:none;">${lead.email}</a></td>
+                  <td>${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" style="color:#34D399; text-decoration:none; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="message-circle" style="width:13px;height:13px;"></i> ${lead.whatsapp}</a>` : '<span style="color:var(--text-muted);">-</span>'}</td>
+                  <td><strong>${lead.city || '-'}</strong></td>
+                  <td><span style="color:#CBD5E1;">${lead.specialty || '-'}</span></td>
+                  <td><span class="badge-status badge-active" style="background:rgba(16,185,129,0.1); color:#34D399; border-color:rgba(16,185,129,0.2);">${lead.budgetTier || 'Standard'}</span></td>
+                  <td><span style="text-transform:uppercase; font-size:0.75rem; color:var(--text-muted);">${lang}</span></td>
+                  <td>
+                    <a href="${mailtoUrl}" class="action-btn btn-call" style="background:#2563EB; display:inline-flex; align-items:center; gap:4px;" title="Reply with pre-composed procedure">
+                      <i data-lucide="send" style="width:12px;height:12px;"></i> Reply
+                    </a>
+                  </td>
+                </tr>
+              `;
+            }).join('');
+          }
+        }
+
+        // Populate Issue Reports KPI & Table
+        const issueReports = data.issueReports || [];
+        const issuesKpiEl = document.getElementById('kpi-issue-reports');
+        if (issuesKpiEl) issuesKpiEl.textContent = issueReports.length;
+        const issuesBadgeEl = document.getElementById('issue-reports-badge');
+        if (issuesBadgeEl) issuesBadgeEl.textContent = `${issueReports.length} Report${issueReports.length === 1 ? '' : 's'}`;
+
+        const issuesTbody = document.getElementById('issue-reports-table-body');
+        if (issuesTbody) {
+          if (issueReports.length === 0) {
+            issuesTbody.innerHTML = `
+              <tr>
+                <td colspan="8" style="text-align:center; padding:30px 20px; color:var(--text-muted);">
+                  <div style="display:flex; justify-content:center; margin-bottom:8px; color:#10B981;"><i data-lucide="check-circle-2" style="width:36px;height:36px;"></i></div>
+                  <div style="font-weight:600; color:#fff; margin-bottom:2px;">Inbox Zero • No Issues Reported</div>
+                  <p style="font-size:0.8rem;">When users tap "Report an Issue / Help" in their profile, issues will appear here with instant reply options.</p>
+                </td>
+              </tr>
+            `;
+          } else {
+            issuesTbody.innerHTML = issueReports.map(rep => {
+              const dateStr = rep.createdAt ? new Date(rep.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Recent';
+              const cleanPhone = (rep.phone || '').replace(/\D/g, '');
+              const lang = (rep.lang || 'en').toLowerCase();
+              const category = rep.category || 'Issue';
+              const roleBadge = rep.userRole === 'doctor' 
+                ? '<span style="background:rgba(59,130,246,0.15); color:#60A5FA; padding:2px 8px; border-radius:12px; font-size:0.75rem; font-weight:700; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="stethoscope" style="width:12px;height:12px;"></i> Doctor</span>'
+                : '<span style="background:rgba(16,185,129,0.15); color:#34D399; padding:2px 8px; border-radius:12px; font-size:0.75rem; font-weight:700; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="user" style="width:12px;height:12px;"></i> Patient</span>';
+              
+              const catBadge = `<span style="background:rgba(245,158,11,0.15); color:#FBBF24; padding:2px 8px; border-radius:12px; font-size:0.75rem; font-weight:600;">${category}</span>`;
+
+              // Pre-composed 10-language response generator
+              let emailSubject = `Medko Support: Update regarding your reported issue`;
+              let emailBody = `Hello ${rep.userName || 'there'},\n\nThank you for reaching out to Medko Support regarding your ${category} report:\n"${rep.description || ''}"\n\nOur engineering and support team has reviewed your report. We are actively investigating this and working on resolving it.\n\nCould you please let us know if you have any additional details or screenshots that could help us resolve this faster?\n\nBest regards,\nMedko Support Team\ninfo@medko.app`;
+
+              if (lang.startsWith('pt')) {
+                emailSubject = `Suporte Medko: Atualização sobre o seu chamado`;
+                emailBody = `Olá ${rep.userName || ''},\n\nObrigado por entrar em contato com o Suporte da Medko referente ao seu relato sobre ${category}:\n"${rep.description || ''}"\n\nNossa equipe técnica já revisou sua mensagem e está investigando para solucionar o mais rápido possível.\n\nSe você tiver mais detalhes ou capturas de tela para compartilhar, por favor responda a este email.\n\nAtenciosamente,\nEquipe de Suporte Medko\ninfo@medko.app`;
+              } else if (lang.startsWith('es')) {
+                emailSubject = `Soporte Medko: Actualización sobre el problema reportado`;
+                emailBody = `Hola ${rep.userName || ''},\n\nGracias por comunicarse con el Soporte de Medko respecto a su reporte sobre ${category}:\n"${rep.description || ''}"\n\nNuestro equipo técnico ha revisado su caso y está trabajando para solucionarlo a la brevedad.\n\nSi tiene detalles adicionales o capturas de pantalla, por favor responda a este correo.\n\nSaludos cordiales,\nEquipo de Soporte Medko\ninfo@medko.app`;
+              } else if (lang.startsWith('fr')) {
+                emailSubject = `Support Medko : Suivi de votre signalement`;
+                emailBody = `Bonjour ${rep.userName || ''},\n\nMerci d'avoir contacté l'équipe Support Medko concernant votre signalement (${category}) :\n"${rep.description || ''}"\n\nNotre equipe technique examine actuellement votre demande pour y apporter une solution rapide.\n\nSi vous avez des précisions ou captures d'écran supplémentaires, n'hésitez pas à répondre directement à cet email.\n\nCordialement,\nL'équipe Support Medko\ninfo@medko.app`;
+              } else if (lang.startsWith('de')) {
+                emailSubject = `Medko Support: Rückmeldung zu Ihrer Fehlermeldung`;
+                emailBody = `Hallo ${rep.userName || ''},\n\nvielen Dank für Ihre Kontaktaufnahme mit dem Medko Support bezüglich Ihrer Meldung (${category}):\n"${rep.description || ''}"\n\nUnser technisches Team prüft den Sachverhalt bereits, um das Anliegen schnellstmöglich zu beheben.\n\nFalls Sie weitere Details oder Screenshots haben, antworten Sie gerne direkt auf diese E-Mail.\n\nMit freundlichen Grüßen,\nIhr Medko Support-Team\ninfo@medko.app`;
+              } else if (lang.startsWith('hi')) {
+                emailSubject = `Medko सहायता: आपकी दर्ज की गई समस्या पर अपडेट`;
+                emailBody = `नमस्ते ${rep.userName || ''},\n\nMedko सपोर्ट से संपर्क करने के लिए धन्यवाद। आपकी श्रेणी (${category}) पर प्राप्त रिपोर्ट:\n"${rep.description || ''}"\n\nहमारी तकनीकी टीम ने आपकी रिपोर्ट की समीक्षा की है और इसे जल्द से जल्द हल करने पर काम कर रही है।\n\nयदि आपके पास कोई अतिरिक्त विवरण या स्क्रीनशॉट हैं, तो कृपया इस ईमेल का उत्तर दें।\n\nसादर,\nMedko सपोर्ट टीम\ninfo@medko.app`;
+              } else if (lang.startsWith('ar')) {
+                emailSubject = `دعم Medko: تحديث بخصوص البلاغ المقدم منكم`;
+                emailBody = `مرحباً ${rep.userName || ''}،\n\nشكراً لتواصلكم مع فريق دعم Medko بخصوص بلاغكم حول (${category}):\n"${rep.description || ''}"\n\nيقوم فريقنا الفني حالياً بمراجعة البلاغ والعمل على حله في أسرع وقت ممكن.\n\nإذا كانت لديكم أي تفاصيل إضافية أو لقطات شاشة، يرجى الرد على هذا البريد الإلكتروني.\n\nمع خالص التحية،\nفريق دعم Medko\ninfo@medko.app`;
+              } else if (lang.startsWith('ru')) {
+                emailSubject = `Поддержка Medko: обновление по вашему обращению`;
+                emailBody = `Здравствуйте, ${rep.userName || ''}!\n\nСпасибо за обращение в службу поддержки Medko по вопросу (${category}):\n"${rep.description || ''}"\n\nНаша техническая команда уже рассматривает вашу заявку и работает над её решением.\n\nЕсли у вас есть дополнительные подробности или скриншоты, пожалуйста, ответьте на это письмо.\n\nС уважением,\nСлужба поддержки Medko\ninfo@medko.app`;
+              } else if (lang.startsWith('zh')) {
+                emailSubject = `Medko 技术支持：关于您反馈问题的处理进展`;
+                emailBody = `您好，${rep.userName || ''}：\n\n感谢您联系 Medko 技术支持团队。关于您提交的类别（${category}）反馈：\n"${rep.description || ''}"\n\n我们的技术团队已收到并正在加急排查和处理。\n\n若您有更多补充细节或错误截图，欢迎直接回复此邮件。\n\n顺祝商祺，\nMedko 支持团队\ninfo@medko.app`;
+              } else if (lang.startsWith('id')) {
+                emailSubject = `Dukungan Medko: Pembaruan terkait laporan kendala Anda`;
+                emailBody = `Halo ${rep.userName || ''},\n\nTerima kasih telah menghubungi Tim Dukungan Medko terkait laporan Anda (${category}):\n"${rep.description || ''}"\n\nTim teknis kami telah meninjau laporan Anda dan sedang menanganinya secepat mungkin.\n\nJika Anda memiliki rincian tambahan atau tangkapan layar, silakan balas email ini.\n\nSalam hangat,\nTim Dukungan Medko\ninfo@medko.app`;
+              }
+
+              const mailtoUrl = `mailto:${rep.email}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
+
+              return `
+                <tr>
+                  <td style="color:var(--text-muted); font-size:0.75rem; white-space:nowrap;">${dateStr}</td>
+                  <td><strong>${rep.userName || 'User'}</strong><div style="font-size:0.7rem; color:var(--text-muted); font-family:monospace;">${rep.userId || ''}</div></td>
+                  <td>${roleBadge}</td>
+                  <td>${catBadge}</td>
+                  <td style="max-width:280px; word-break:break-word; font-size:0.83rem; line-height:1.4;"><div style="max-height:80px; overflow-y:auto;">${rep.description || '-'}</div></td>
+                  <td>
+                    <span style="font-size:0.75rem; background:rgba(255,255,255,0.06); padding:2px 6px; border-radius:4px; display:inline-flex; align-items:center; gap:4px; margin-bottom:2px;"><i data-lucide="smartphone" style="width:11px;height:11px;"></i> ${rep.platform || 'Web'}</span>
+                    <div><span style="text-transform:uppercase; font-size:0.72rem; color:var(--text-muted); display:inline-flex; align-items:center; gap:3px;"><i data-lucide="globe" style="width:11px;height:11px;"></i> ${lang}</span></div>
+                  </td>
+                  <td>
+                    <div><a href="mailto:${rep.email}" style="color:#60A5FA; text-decoration:none; font-size:0.82rem;">${rep.email}</a></div>
+                    ${cleanPhone ? `<div style="margin-top:4px;"><a href="https://wa.me/${cleanPhone}" target="_blank" style="color:#34D399; text-decoration:none; font-size:0.78rem; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="message-circle" style="width:12px;height:12px;"></i> ${rep.phone}</a></div>` : ''}
+                  </td>
+                  <td>
+                    <a href="${mailtoUrl}" class="action-btn btn-call" style="background:#D97706; display:inline-flex; align-items:center; gap:4px;" title="Reply in user's language">
+                      <i data-lucide="send" style="width:12px;height:12px;"></i> Reply
+                    </a>
+                  </td>
+                </tr>
+              `;
+            }).join('');
+          }
+        }
+
         // Populate Countries
         const countriesDiv = document.getElementById('countries-list');
         if (data.countries && Object.keys(data.countries).length > 0) {
           countriesDiv.innerHTML = Object.entries(data.countries).map(([code, count]) => {
-            const flag = code === '+55' ? '🇧🇷 Brazil (+55)' : code === '+91' ? '🇮🇳 India (+91)' : code === '+1' ? '🇺🇸 USA (+1)' : code;
-            return `<span class="country-pill"><strong>${flag}</strong>: ${count} doctor(s)</span>`;
+            const label = code === '+55' ? 'Brazil (+55)' : code === '+91' ? 'India (+91)' : code === '+1' ? 'USA (+1)' : code;
+            return `<span class="country-pill"><i data-lucide="map-pin" style="width:13px;height:13px;color:#38BDF8;"></i> <strong>${label}</strong>: ${count} doctor(s)</span>`;
           }).join('');
         } else {
-          countriesDiv.innerHTML = '<span class="country-pill">No geographical data yet</span>';
+          countriesDiv.innerHTML = '<span class="country-pill"><i data-lucide="globe" style="width:13px;height:13px;color:var(--text-muted);"></i> No geographical data yet</span>';
         }
+
+        setTimeout(() => { if (window.lucide) lucide.createIcons(); }, 15);
 
       } catch (err) {
         console.error("Admin Load Error:", err);
@@ -238,7 +513,8 @@
     async function toggleDoctorAd(doctorId, newStatus) {
       if (!confirm(`Are you sure you want to ${newStatus ? 'RESUME' : 'PAUSE'} ads for this doctor?`)) return;
       try {
-        const res = await fetch('/api/admin/toggle-ad', {
+        const apiBase = (location.port === '3000') ? 'http://localhost:5001' : '';
+        const res = await fetch(apiBase + '/api/admin/toggle-ad', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ doctorId, enabled: newStatus })
