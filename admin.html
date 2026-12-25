@@ -250,6 +250,11 @@
   </div>
 
   <script>
+    // Doctors and patients type this data, so it must be escaped before display
+    function esc(value) {
+      if (value === null || value === undefined) return '';
+      return String(value).replace(/[&<>"'`]/g, c => '&#' + c.charCodeAt(0) + ';');
+    }
     async function loadAdminData() {
       try {
         const apiBase = (location.port === '3000') ? 'http://localhost:5001' : '';
@@ -292,25 +297,25 @@
             return `
               <tr>
                 <td>
-                  <strong>${c.name}</strong>
-                  <div style="font-size:0.75rem; color:var(--text-muted);">${c.specialty || 'General Practitioner'}</div>
+                  <strong>${esc(c.name)}</strong>
+                  <div style="font-size:0.75rem; color:var(--text-muted);">${esc(c.specialty || 'General Practitioner')}</div>
                 </td>
                 <td>
-                  <strong>${c.location || 'All City'}</strong>
-                  <div style="font-size:0.75rem; color:var(--text-muted);">${c.country || 'Global'}</div>
+                  <strong>${esc(c.location || 'All City')}</strong>
+                  <div style="font-size:0.75rem; color:var(--text-muted);">${esc(c.country || 'Global')}</div>
                 </td>
                 <td>
                   <div style="display:flex; gap:6px;">
-                    ${cleanPhone ? `<a href="tel:${c.phone}" class="action-btn btn-call" title="Call Doctor"><i data-lucide="phone" style="width:12px;height:12px;"></i> Call</a>` : ''}
+                    ${cleanPhone ? `<a href="tel:${esc(c.phone)}" class="action-btn btn-call" title="Call Doctor"><i data-lucide="phone" style="width:12px;height:12px;"></i> Call</a>` : ''}
                     ${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" class="action-btn btn-wa" title="WhatsApp Doctor"><i data-lucide="message-circle" style="width:12px;height:12px;"></i> WhatsApp</a>` : ''}
                   </div>
                 </td>
-                <td><strong>₹${c.dailyBudget}</strong>/day</td>
-                <td><strong>₹${c.weeklyTotal}</strong>/week</td>
-                <td style="color:#34D399; font-weight:700;">+₹${c.weeklyCut}</td>
+                <td><strong>₹${esc(c.dailyBudget)}</strong>/day</td>
+                <td><strong>₹${esc(c.weeklyTotal)}</strong>/week</td>
+                <td style="color:#34D399; font-weight:700;">+₹${esc(c.weeklyCut)}</td>
                 <td>${statusBadge}</td>
                 <td>
-                  <button class="action-btn btn-toggle" style="background:${toggleColor};" onclick="toggleDoctorAd('${c.id}', ${!c.enabled})">
+                  <button class="action-btn btn-toggle" style="background:${toggleColor};" onclick="toggleDoctorAd('${String(c.id).replace(/[^\w-]/g, '')}', ${!c.enabled})">
                     ${toggleText}
                   </button>
                 </td>
@@ -382,15 +387,15 @@
               return `
                 <tr>
                   <td style="color:var(--text-muted); font-size:0.75rem;">${dateStr}</td>
-                  <td><strong>Dr. ${lead.doctorName || 'Doctor'}</strong></td>
-                  <td><a href="mailto:${lead.email}" style="color:#60A5FA; text-decoration:none;">${lead.email}</a></td>
+                  <td><strong>Dr. ${esc(lead.doctorName || 'Doctor')}</strong></td>
+                  <td><a href="mailto:${esc(lead.email)}" style="color:#60A5FA; text-decoration:none;">${esc(lead.email)}</a></td>
                   <td>${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" style="color:#34D399; text-decoration:none; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="message-circle" style="width:13px;height:13px;"></i> ${lead.whatsapp}</a>` : '<span style="color:var(--text-muted);">-</span>'}</td>
-                  <td><strong>${lead.city || '-'}</strong></td>
-                  <td><span style="color:#CBD5E1;">${lead.specialty || '-'}</span></td>
-                  <td><span class="badge-status badge-active" style="background:rgba(16,185,129,0.1); color:#34D399; border-color:rgba(16,185,129,0.2);">${lead.budgetTier || 'Standard'}</span></td>
-                  <td><span style="text-transform:uppercase; font-size:0.75rem; color:var(--text-muted);">${lang}</span></td>
+                  <td><strong>${esc(lead.city || '-')}</strong></td>
+                  <td><span style="color:#CBD5E1;">${esc(lead.specialty || '-')}</span></td>
+                  <td><span class="badge-status badge-active" style="background:rgba(16,185,129,0.1); color:#34D399; border-color:rgba(16,185,129,0.2);">${esc(lead.budgetTier || 'Standard')}</span></td>
+                  <td><span style="text-transform:uppercase; font-size:0.75rem; color:var(--text-muted);">${esc(lang)}</span></td>
                   <td>
-                    <a href="${mailtoUrl}" class="action-btn btn-call" style="background:#2563EB; display:inline-flex; align-items:center; gap:4px;" title="Reply with pre-composed procedure">
+                    <a href="${esc(mailtoUrl)}" class="action-btn btn-call" style="background:#2563EB; display:inline-flex; align-items:center; gap:4px;" title="Reply with pre-composed procedure">
                       <i data-lucide="send" style="width:12px;height:12px;"></i> Reply
                     </a>
                   </td>
@@ -429,7 +434,7 @@
                 ? '<span style="background:rgba(59,130,246,0.15); color:#60A5FA; padding:2px 8px; border-radius:12px; font-size:0.75rem; font-weight:700; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="stethoscope" style="width:12px;height:12px;"></i> Doctor</span>'
                 : '<span style="background:rgba(16,185,129,0.15); color:#34D399; padding:2px 8px; border-radius:12px; font-size:0.75rem; font-weight:700; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="user" style="width:12px;height:12px;"></i> Patient</span>';
               
-              const catBadge = `<span style="background:rgba(245,158,11,0.15); color:#FBBF24; padding:2px 8px; border-radius:12px; font-size:0.75rem; font-weight:600;">${category}</span>`;
+              const catBadge = `<span style="background:rgba(245,158,11,0.15); color:#FBBF24; padding:2px 8px; border-radius:12px; font-size:0.75rem; font-weight:600;">${esc(category)}</span>`;
 
               // Pre-composed 10-language response generator
               let emailSubject = `Medko Support: Update regarding your reported issue`;
@@ -469,20 +474,20 @@
               return `
                 <tr>
                   <td style="color:var(--text-muted); font-size:0.75rem; white-space:nowrap;">${dateStr}</td>
-                  <td><strong>${rep.userName || 'User'}</strong><div style="font-size:0.7rem; color:var(--text-muted); font-family:monospace;">${rep.userId || ''}</div></td>
+                  <td><strong>${esc(rep.userName || 'User')}</strong><div style="font-size:0.7rem; color:var(--text-muted); font-family:monospace;">${esc(rep.userId || '')}</div></td>
                   <td>${roleBadge}</td>
                   <td>${catBadge}</td>
-                  <td style="max-width:280px; word-break:break-word; font-size:0.83rem; line-height:1.4;"><div style="max-height:80px; overflow-y:auto;">${rep.description || '-'}</div></td>
+                  <td style="max-width:280px; word-break:break-word; font-size:0.83rem; line-height:1.4;"><div style="max-height:80px; overflow-y:auto;">${esc(rep.description || '-')}</div></td>
                   <td>
-                    <span style="font-size:0.75rem; background:rgba(255,255,255,0.06); padding:2px 6px; border-radius:4px; display:inline-flex; align-items:center; gap:4px; margin-bottom:2px;"><i data-lucide="smartphone" style="width:11px;height:11px;"></i> ${rep.platform || 'Web'}</span>
-                    <div><span style="text-transform:uppercase; font-size:0.72rem; color:var(--text-muted); display:inline-flex; align-items:center; gap:3px;"><i data-lucide="globe" style="width:11px;height:11px;"></i> ${lang}</span></div>
+                    <span style="font-size:0.75rem; background:rgba(255,255,255,0.06); padding:2px 6px; border-radius:4px; display:inline-flex; align-items:center; gap:4px; margin-bottom:2px;"><i data-lucide="smartphone" style="width:11px;height:11px;"></i> ${esc(rep.platform || 'Web')}</span>
+                    <div><span style="text-transform:uppercase; font-size:0.72rem; color:var(--text-muted); display:inline-flex; align-items:center; gap:3px;"><i data-lucide="globe" style="width:11px;height:11px;"></i> ${esc(lang)}</span></div>
                   </td>
                   <td>
-                    <div><a href="mailto:${rep.email}" style="color:#60A5FA; text-decoration:none; font-size:0.82rem;">${rep.email}</a></div>
-                    ${cleanPhone ? `<div style="margin-top:4px;"><a href="https://wa.me/${cleanPhone}" target="_blank" style="color:#34D399; text-decoration:none; font-size:0.78rem; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="message-circle" style="width:12px;height:12px;"></i> ${rep.phone}</a></div>` : ''}
+                    <div><a href="mailto:${esc(rep.email)}" style="color:#60A5FA; text-decoration:none; font-size:0.82rem;">${esc(rep.email)}</a></div>
+                    ${cleanPhone ? `<div style="margin-top:4px;"><a href="https://wa.me/${cleanPhone}" target="_blank" style="color:#34D399; text-decoration:none; font-size:0.78rem; display:inline-flex; align-items:center; gap:4px;"><i data-lucide="message-circle" style="width:12px;height:12px;"></i> ${esc(rep.phone)}</a></div>` : ''}
                   </td>
                   <td>
-                    <a href="${mailtoUrl}" class="action-btn btn-call" style="background:#D97706; display:inline-flex; align-items:center; gap:4px;" title="Reply in user's language">
+                    <a href="${esc(mailtoUrl)}" class="action-btn btn-call" style="background:#D97706; display:inline-flex; align-items:center; gap:4px;" title="Reply in user's language">
                       <i data-lucide="send" style="width:12px;height:12px;"></i> Reply
                     </a>
                   </td>
@@ -497,7 +502,7 @@
         if (data.countries && Object.keys(data.countries).length > 0) {
           countriesDiv.innerHTML = Object.entries(data.countries).map(([code, count]) => {
             const label = code === '+55' ? 'Brazil (+55)' : code === '+91' ? 'India (+91)' : code === '+1' ? 'USA (+1)' : code;
-            return `<span class="country-pill"><i data-lucide="map-pin" style="width:13px;height:13px;color:#38BDF8;"></i> <strong>${label}</strong>: ${count} doctor(s)</span>`;
+            return `<span class="country-pill"><i data-lucide="map-pin" style="width:13px;height:13px;color:#38BDF8;"></i> <strong>${esc(label)}</strong>: ${count} doctor(s)</span>`;
           }).join('');
         } else {
           countriesDiv.innerHTML = '<span class="country-pill"><i data-lucide="globe" style="width:13px;height:13px;color:var(--text-muted);"></i> No geographical data yet</span>';

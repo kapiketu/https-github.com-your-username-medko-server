@@ -1,3 +1,9 @@
 .env
 service-account.json
 node_modules
+# Written while the server runs; can contain personal details
+crash_reports.json
+expert_leads.json
+issue_reports.json
+*.log
+.DS_Store

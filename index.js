@@ -54,6 +54,7 @@ try {
 }
 
 const app = express();
+app.set('trust proxy', 1); // Render puts one proxy in front of the app; makes req.ip the real caller
 app.use(cors());
 app.use(express.json());
 console.log("⚡️ [DEBUG] Express app setup completed.");
@@ -66,14 +67,434 @@ app.get('/health', (req, res) => {
   res.json({ status: 'healthy' });
 });
 
+// ===== IDENTITY & ACCESS CONTROL =====
+// Login tokens carry { phone, doctorId, patientIds }. These claims are set only by this server,
+// after the SMS code is verified. firestore.rules relies on the same claims.
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+// Does a stored record belong to this verified number (digits including country code)?
+function recordMatchesPhone(record, cleanPhone) {
+  const raw = String(record.phone || '');
+  const digits = raw.replace(/\D/g, '');
+  const country = String(record.countryCode || '').replace(/\D/g, '');
+  if (!digits) return false;
+  if (country) return (country + digits) === cleanPhone || (digits === cleanPhone && digits.startsWith(country));
+  // Older records without a country code were saved as 10-digit Indian numbers
+  if (!raw.trim().startsWith('+') && digits.length === 10) return ('91' + digits) === cleanPhone;
+  return digits === cleanPhone;
+}
+
+async function findRecordsByPhone(collection, cleanPhone) {
+  const formats = [];
+  for (let i = 0; i <= 3; i++) {
+    const part = cleanPhone.slice(i);
+    if (part.length >= 7) formats.push(part, '+' + part);
+  }
+  const snap = await admin.firestore().collection(collection).where('phone', 'in', formats).get();
+  return snap.docs
+    .filter(d => recordMatchesPhone(d.data(), cleanPhone))
+    .sort((a, b) => a.createTime.toMillis() - b.createTime.toMillis());
+}
+
+// Find the doctor / patient records owned by a verified phone number
+async function resolveIdentity(cleanPhone) {
+  const uid = 'doc_' + cleanPhone;
+  const [ownDoc, doctorDocs, patientDocs] = await Promise.all([
+    admin.firestore().collection('doctors').doc(uid).get(),
+    findRecordsByPhone('doctors', cleanPhone),
+    findRecordsByPhone('patients', cleanPhone)
+  ]);
+  // Prefer the record created by this number, then older records, over another
+  // doctor's record that merely lists this number
+  const doctor = ownDoc.exists ? ownDoc : (doctorDocs.find(d => !d.id.startsWith('doc_')) || doctorDocs[0]);
+  return {
+    phone: cleanPhone,
+    doctorId: doctor ? doctor.id : null,
+    patientIds: patientDocs.slice(0, 20).map(d => d.id) // Firebase limits claims to 1000 bytes
+  };
+}
+
+function identityClaims(identity) {
+  const claims = { phone: identity.phone, patientIds: identity.patientIds };
+  if (identity.doctorId) claims.doctorId = identity.doctorId;
+  return claims;
+}
+
+// Work out who sent a request from its Firebase login token
+async function readIdentity(req) {
+  if (!adminApp) throw httpError(503, "Authentication service unavailable");
+  const match = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+  if (!match) throw httpError(401, "Please sign in to continue");
+
+  let decoded;
+  try {
+    decoded = await admin.auth().verifyIdToken(match[1]);
+  } catch (e) {
+    throw httpError(401, "Session expired. Please sign in again.");
+  }
+
+  try {
+    const uidPhone = /^doc_(\d{7,15})$/.exec(decoded.uid);
+    const phone = decoded.phone || (uidPhone && uidPhone[1]) || String(decoded.phone_number || '').replace(/\D/g, '');
+    const doctorIds = new Set([decoded.uid]);
+    const patientIds = new Set([decoded.uid]);
+    const addIds = (d, p) => { if (d) doctorIds.add(d); (p || []).forEach(id => patientIds.add(id)); };
+    addIds(decoded.doctorId, decoded.patientIds);
+    if (!Array.isArray(decoded.patientIds) && phone) {
+      // Session created before claims were introduced
+      const identity = await resolveIdentity(phone);
+      addIds(identity.doctorId, identity.patientIds);
+    }
+    return { uid: decoded.uid, phone, doctorIds, patientIds };
+  } catch (e) {
+    console.error("Identity lookup failed:", e.message);
+    throw httpError(503, "Could not check your account. Please try again.");
+  }
+}
+
+// Reject requests without a valid Firebase login token
+async function requireAuth(req, res, next) {
+  try {
+    req.identity = await readIdentity(req);
+  } catch (error) {
+    return sendRouteError(res, "Sign-in check", error);
+  }
+  next();
+}
+
+function requireOwnDoctorId(req, res, next) {
+  const { doctorId } = req.body;
+  if (!doctorId) return res.status(400).json({ error: "Missing doctorId" });
+  if (typeof doctorId !== 'string' || !/^[\w-]+$/.test(doctorId) || !req.identity.doctorIds.has(doctorId)) {
+    return res.status(403).json({ error: "You can only manage your own account" });
+  }
+  next();
+}
+
+// Fixed-window limiter for a caller (signed-in user, otherwise IP address)
+function limitRequests(name, max, windowMs) {
+  return (req, res, next) => {
+    const who = req.identity ? req.identity.uid : req.ip;
+    if (!checkOtpRateLimit(`${name}_${who}`, max, windowMs)) {
+      return res.status(429).json({ error: "Too many requests. Please wait and try again." });
+    }
+    next();
+  };
+}
+
+// ===== BOOKING =====
+const SAFE_ID = /^[\w-]{1,128}$/;
+
+function readSlotRequest(body) {
+  const { doctorId, date } = body || {};
+  if (typeof doctorId !== 'string' || !SAFE_ID.test(doctorId)) throw httpError(400, "Invalid doctor");
+  if (typeof date !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date)) throw httpError(400, "Invalid date");
+  return { doctorId, date };
+}
+
+function dayAppointments(doctorId, date) {
+  return admin.firestore().collection('appointments').where('doctorId', '==', doctorId).where('date', '==', date);
+}
+
+// Times already taken with a doctor. Never returns who booked them.
+app.post('/api/booked-times', requireAuth, limitRequests('booked-times', 120, 60000), async (req, res) => {
+  try {
+    const { doctorId, date } = readSlotRequest(req.body);
+    const snap = await dayAppointments(doctorId, date).get();
+    const times = snap.docs.map(d => d.data()).filter(a => a.status !== 'cancelled' && a.time).map(a => a.time);
+    res.json({ times: [...new Set(times)] });
+  } catch (error) {
+    sendRouteError(res, "Booked times", error);
+  }
+});
+
+// Book an appointment, or move one (reschedule: true). The check and the save happen in one
+// transaction, so two people can never get the same time.
+app.post('/api/book-appointment', requireAuth, limitRequests('book', 30, 60000), async (req, res) => {
+  try {
+    const { doctorId, date } = readSlotRequest(req.body);
+    const { appointmentId, patientId, time, reschedule } = req.body;
+    if (typeof patientId !== 'string' || !SAFE_ID.test(patientId)) throw httpError(400, "Invalid patient");
+    if (typeof appointmentId !== 'string' || !SAFE_ID.test(appointmentId)) throw httpError(400, "Invalid appointment");
+    if (typeof time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw httpError(400, "Invalid time");
+    // One day of tolerance, because the clinic can be behind the server's time zone
+    if (date < new Date(Date.now() - 86400000).toISOString().slice(0, 10)) throw httpError(400, "Please choose a future date");
+
+    const isPatient = req.identity.patientIds.has(patientId);
+    const isDoctor = req.identity.doctorIds.has(doctorId);
+    if (!isPatient && !isDoctor) throw httpError(403, "You can only book your own appointments");
+
+    const store = admin.firestore();
+    const apptRef = store.collection('appointments').doc(appointmentId);
+    const patientRef = store.collection('patients').doc(patientId);
+    // Bookings for the same doctor and day wait for each other on this document
+    const lockRef = store.collection('booking_locks').doc(`${doctorId}_${date}`);
+
+    const savedId = await store.runTransaction(async (tx) => {
+      const [, doctorSnap, patientSnap, apptSnap, daySnap] = await Promise.all([
+        tx.get(lockRef),
+        tx.get(store.collection('doctors').doc(doctorId)),
+        tx.get(patientRef),
+        tx.get(apptRef),
+        tx.get(dayAppointments(doctorId, date))
+      ]);
+      if (!doctorSnap.exists) throw httpError(404, "Doctor not found");
+      if (!patientSnap.exists) throw httpError(404, "Patient not found");
+      const linkedDoctors = patientSnap.data().doctorIds || [];
+      if (!isPatient && !linkedDoctors.includes(doctorId)) throw httpError(403, "This patient is not registered with your clinic");
+
+      const existing = apptSnap.exists ? apptSnap.data() : null;
+      if (existing && (existing.doctorId !== doctorId || existing.patientId !== patientId)) {
+        throw httpError(403, "You can only change your own appointments");
+      }
+      if (reschedule) {
+        if (!existing) throw httpError(404, "Appointment not found");
+        if (existing.status !== 'waiting') throw httpError(400, "This appointment can no longer be moved");
+      } else if (existing) {
+        return appointmentId; // The same request was already saved (retry after a slow connection)
+      }
+
+      const taken = daySnap.docs.find(d => d.id !== appointmentId && d.data().time === time && d.data().status !== 'cancelled');
+      // The patient already has this time, e.g. they tapped again after losing the connection
+      if (taken && !reschedule && taken.data().patientId === patientId) return taken.id;
+      if (taken) throw httpError(409, "This time slot is already booked. Please choose another time.");
+
+      tx.set(lockRef, { updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      if (reschedule) {
+        tx.update(apptRef, { date, time });
+      } else {
+        tx.set(apptRef, { doctorId, patientId, date, time, status: 'waiting', notes: '' });
+      }
+      if (!linkedDoctors.includes(doctorId)) {
+        tx.update(patientRef, { doctorIds: admin.firestore.FieldValue.arrayUnion(doctorId) });
+      }
+      return appointmentId;
+    });
+    res.json({ success: true, id: savedId });
+  } catch (error) {
+    sendRouteError(res, "Booking", error);
+  }
+});
+
+// ===== ACCOUNT DELETION =====
+// Done here because the app is not allowed to delete prescriptions or stop ads by itself.
+// Every step can be repeated, so if one fails the person can simply try again.
+
+// "prescriptions/x_1.pdf" from a Firebase download link, otherwise null
+function storedFilePath(url) {
+  const match = /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/[^/]+\/o\/([^?#]+)/.exec(String(url || ''));
+  try {
+    return match ? decodeURIComponent(match[1]) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Uploaded files are removed as well as possible: a storage problem is logged, but it
+// must not stop someone from deleting their account.
+async function deleteStoredFiles(owner, prefixes, paths = []) {
+  try {
+    const bucket = admin.storage().bucket(process.env.FIREBASE_STORAGE_BUCKET || `${serviceAccount.project_id}.firebasestorage.app`);
+    const jobs = [
+      ...prefixes.map(prefix => bucket.deleteFiles({ prefix, force: true })),
+      ...paths.map(path => bucket.file(path).delete({ ignoreNotFound: true }))
+    ];
+    const work = Promise.allSettled(jobs).then(results => {
+      const failed = results.filter(r => r.status === 'rejected');
+      if (failed.length) console.error(`Account deletion: files left for ${owner}:`, String(failed[0].reason?.message || failed[0].reason));
+    });
+    let timer;
+    await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, 15000); })]);
+    clearTimeout(timer);
+  } catch (e) {
+    console.error(`Account deletion: files left for ${owner}:`, e.message);
+  }
+}
+
+async function deletePatientRecords(patientId) {
+  const store = admin.firestore();
+  const files = new Set();
+  for (const name of ['appointments', 'prescriptions', 'reports']) {
+    const { docs } = await store.collection(name).where('patientId', '==', patientId).get();
+    for (const doc of docs) {
+      const { file, fileUrl, doctorId } = doc.data();
+      // Patients can edit their reports, so a link in one is not proof that the file is theirs.
+      // Their report files are found by folder instead.
+      const path = name === 'reports' ? null : storedFilePath(file || fileUrl);
+      if (path && path.startsWith(`prescriptions/${doctorId}_`)) files.add(path);
+    }
+    for (let i = 0; i < docs.length; i += 400) {
+      const batch = store.batch();
+      docs.slice(i, i + 400).forEach(doc => batch.delete(doc.ref));
+      await batch.commit();
+    }
+  }
+  return [...files];
+}
+
+async function deletePatientAccount(patientId) {
+  const files = await deletePatientRecords(patientId);
+  await admin.firestore().collection('patients').doc(patientId).delete();
+  // Anything booked while the lines above were running
+  files.push(...await deletePatientRecords(patientId));
+  await deleteStoredFiles(patientId, [`reports/${patientId}/`, `reports/${patientId}_`], files);
+}
+
+// Visits and prescriptions stay: they belong to the patients too
+async function deleteDoctorAccount(doctorId) {
+  const store = admin.firestore();
+  const customer = getCustomer();
+  try {
+    if (customer) {
+      await stopCampaign(customer, doctorId);
+    } else if ((await store.collection('ad_accounts').doc(doctorId).get()).data()?.running) {
+      throw new Error("Google Ads is not connected");
+    }
+  } catch (e) {
+    // Without the account nobody could stop the ads any more
+    console.error(`Account deletion: could not stop ads for ${doctorId}:`, e.message);
+    throw httpError(502, "We could not stop your ads, so your account was not deleted. Please try again in a few minutes.");
+  }
+  await store.collection('doctors').doc(doctorId).delete();
+  await deleteStoredFiles(doctorId, [`signatures/${doctorId}_`]);
+}
+
+app.post('/api/delete-account', requireAuth, limitRequests('delete-account', 10, 60000), async (req, res) => {
+  try {
+    const { role, id } = req.body || {};
+    if (role !== 'doctor' && role !== 'patient') throw httpError(400, "Invalid account type");
+    const ownIds = role === 'doctor' ? req.identity.doctorIds : req.identity.patientIds;
+    if (typeof id !== 'string' || !SAFE_ID.test(id) || !ownIds.has(id)) throw httpError(403, "You can only delete your own account");
+    await (role === 'doctor' ? deleteDoctorAccount(id) : deletePatientAccount(id));
+    res.json({ success: true });
+  } catch (error) {
+    sendRouteError(res, "Account deletion", error);
+  }
+});
+
+// ===== QR CHECK-IN =====
+// Used in the waiting room by people who are not logged in, so these routes never reveal
+// whether a phone number is already known.
+
+async function loadCheckinClinic(doctorId) {
+  if (!adminApp) throw httpError(503, "Check-in is unavailable right now. Please tell the reception.");
+  if (typeof doctorId !== 'string' || !SAFE_ID.test(doctorId)) throw httpError(400, "Invalid clinic code");
+  const snap = await admin.firestore().collection('doctors').doc(doctorId).get();
+  if (!snap.exists) throw httpError(404, "Clinic not found. Please ask the reception for a new QR code.");
+  return snap;
+}
+
+function publicClinicDetails(snap) {
+  const { name, clinicName, countryCode } = snap.data();
+  return { name: name || '', clinicName: clinicName || '', countryCode: String(countryCode || '').replace(/\D/g, '') };
+}
+
+// Same rule as samePersonName() in the app
+function samePersonName(a, b) {
+  const words = value => String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/\s+/).filter(Boolean);
+  const [short, long] = [words(a), words(b)].sort((x, y) => x.length - y.length);
+  if (short.length === 0) return true;
+  return short.every(word => long.includes(word));
+}
+
+app.get('/api/checkin-clinic', limitRequests('checkin-clinic', 60, 60000), async (req, res) => {
+  try {
+    res.json(publicClinicDetails(await loadCheckinClinic(req.query.doctorId)));
+  } catch (error) {
+    sendRouteError(res, "Check-in clinic", error);
+  }
+});
+
+app.post('/api/qr-checkin', limitRequests('checkin', 20, 60000), async (req, res) => {
+  try {
+    const { doctorId, patientId, name, phone, countryCode, date, time } = req.body || {};
+    const clinic = await loadCheckinClinic(doctorId);
+    if (typeof time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw httpError(400, "Invalid time");
+    // The phone sends the clinic's local date, which is at most a day away from the server's
+    const dayGap = Math.abs(Date.parse(date + 'T12:00:00Z') - Date.now());
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !(dayGap < 36 * 3600000)) throw httpError(400, "Please check the date on your phone");
+
+    const store = admin.firestore();
+    let patientRef = null;
+    let newPatient = null;
+    if (patientId !== undefined) {
+      // Logged in on this phone
+      const identity = await readIdentity(req);
+      if (typeof patientId !== 'string' || !SAFE_ID.test(patientId) || !identity.patientIds.has(patientId)) throw httpError(403, "You can only check in yourself");
+      patientRef = store.collection('patients').doc(patientId);
+      if (!(await patientRef.get()).exists) throw httpError(404, "Patient not found");
+    } else {
+      const cleanName = typeof name === 'string' ? name.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+      const country = String(countryCode || '').replace(/\D/g, '');
+      const cleanPhone = country + String(phone || '').replace(/\D/g, '');
+      if (!cleanName) throw httpError(400, "Please enter your name");
+      if (!country || !/^\d{8,15}$/.test(cleanPhone)) throw httpError(400, "Please enter a valid phone number");
+      if (!checkOtpRateLimit(`checkin_phone_${cleanPhone}`, 6, 3600000) || !checkOtpRateLimit(`checkin_doctor_${doctorId}`, 100, 3600000)) {
+        throw httpError(429, "Too many check-ins. Please tell the reception.");
+      }
+      // The number is not verified here, so only records this clinic already has are matched.
+      // A record from another clinic must not become visible to this doctor.
+      const known = (await findRecordsByPhone('patients', cleanPhone))
+        .find(d => (d.data().doctorIds || []).includes(doctorId) && samePersonName(d.data().name, cleanName));
+      patientRef = known ? known.ref : store.collection('patients').doc();
+      if (!known) {
+        newPatient = {
+          name: cleanName, email: '', phone: '+' + cleanPhone, countryCode: country, age: '', gender: '', blood: '', notes: '',
+          doctorIds: [doctorId], source: 'qr-checkin', createdAt: new Date().toISOString()
+        };
+      }
+    }
+
+    const lockRef = store.collection('booking_locks').doc(`${doctorId}_${date}`);
+    await store.runTransaction(async (tx) => {
+      const [, daySnap] = await Promise.all([tx.get(lockRef), tx.get(dayAppointments(doctorId, date))]);
+      // Someone who booked for today is marked as arrived instead of being added twice
+      const booked = daySnap.docs.find(d => d.data().patientId === patientRef.id && d.data().status === 'waiting');
+      const checkedInAt = new Date().toISOString();
+      tx.set(lockRef, { updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      if (newPatient) tx.set(patientRef, newPatient);
+      else tx.update(patientRef, { doctorIds: admin.firestore.FieldValue.arrayUnion(doctorId) });
+      if (booked) {
+        tx.update(booked.ref, { checkedInAt });
+      } else {
+        tx.set(store.collection('appointments').doc(), {
+          doctorId, patientId: patientRef.id, date, time, status: 'waiting', notes: 'Walk-in / QR Check-in', checkedInAt
+        });
+      }
+    });
+
+    const details = publicClinicDetails(clinic);
+    res.json({ success: true, name: details.name, clinicName: details.clinicName });
+
+    const token = clinic.data().pushToken || clinic.data().fcmToken;
+    if (token) {
+      const who = newPatient ? newPatient.name : ((await patientRef.get()).data() || {}).name || 'A patient';
+      sendPushMessage(token, 'Patient checked in', `${who} has arrived.`, { page: 'doc-appointments' })
+        .catch(err => console.warn("Check-in push notice:", err.message));
+    }
+  } catch (error) {
+    if (res.headersSent) return console.warn("Check-in follow-up notice:", error.message);
+    sendRouteError(res, "QR check-in", error);
+  }
+});
+
 // ===== PUSH NOTIFICATIONS API =====
 
 // 1. Save or update user FCM/APNs push token in Firestore
-app.post('/api/save-push-token', async (req, res) => {
+app.post('/api/save-push-token', requireAuth, async (req, res) => {
   try {
     const { userId, role, pushToken } = req.body;
     if (!userId || !pushToken) {
       return res.status(400).json({ error: "Missing userId or pushToken" });
+    }
+    const ownIds = role === 'doctor' ? req.identity.doctorIds : req.identity.patientIds;
+    if (!ownIds.has(userId)) {
+      return res.status(403).json({ error: "You can only register your own device" });
     }
     if (!adminApp) {
       return res.status(500).json({ error: "Firebase Admin not initialized on server" });
@@ -93,77 +514,79 @@ app.post('/api/save-push-token', async (req, res) => {
   }
 });
 
+// Who may notify whom: a doctor their own patients, a patient their own doctors
+async function findPushTarget(identity, targetUserId) {
+  const db = admin.firestore();
+  const patient = await db.collection('patients').doc(targetUserId).get();
+  if (patient.exists) {
+    const linked = patient.data().doctorIds || [];
+    if (identity.patientIds.has(targetUserId) || linked.some(id => identity.doctorIds.has(id))) return patient;
+  }
+  const doctor = await db.collection('doctors').doc(targetUserId).get();
+  if (doctor.exists) {
+    if (identity.doctorIds.has(targetUserId)) return doctor;
+    const own = await db.getAll(...[...identity.patientIds].map(id => db.collection('patients').doc(id)));
+    if (own.some(p => p.exists && (p.data().doctorIds || []).includes(targetUserId))) return doctor;
+  }
+  return null;
+}
+
+function sendPushMessage(token, title, body, data) {
+  const payload = {
+    token: token,
+    notification: {
+      title: title,
+      body: body
+    },
+    data: {
+      ...(data || {}),
+      title: title,
+      body: body,
+      click_action: 'FLUTTER_NOTIFICATION_CLICK'
+    },
+    android: {
+      priority: 'high',
+      notification: {
+        sound: 'default',
+        channelId: 'medko_alerts',
+        priority: 'max'
+      }
+    },
+    apns: {
+      payload: {
+        aps: {
+          sound: 'default',
+          badge: 1
+        }
+      }
+    }
+  };
+  return admin.messaging().send(payload);
+}
+
 // 2. Dispatch native push notification to target user
-app.post('/api/send-push', async (req, res) => {
+app.post('/api/send-push', requireAuth, limitRequests('push', 60, 60000), async (req, res) => {
   try {
-    const { targetUserId, targetRole, title, body, data } = req.body;
+    const { targetUserId, title, body, data } = req.body;
     if (!title || !body) {
       return res.status(400).json({ error: "Missing title or body" });
     }
-
-    if (!adminApp) {
-      console.warn("⚠️ Push skipped: Firebase Admin not initialized.");
-      return res.json({ sent: false, reason: "Firebase Admin not initialized" });
+    if (typeof targetUserId !== 'string' || !targetUserId || targetUserId.includes('/')) {
+      return res.status(400).json({ error: "Missing targetUserId" });
     }
 
-    let token = req.body.token;
-
-    // Look up token in Firestore if not directly provided
-    if (!token && targetUserId) {
-      const db = admin.firestore();
-      let doc = null;
-      if (targetRole) {
-        const col = targetRole === 'doctor' ? 'doctors' : 'patients';
-        doc = await db.collection(col).doc(targetUserId).get();
-      } else {
-        doc = await db.collection('doctors').doc(targetUserId).get();
-        if (!doc.exists) {
-          doc = await db.collection('patients').doc(targetUserId).get();
-        }
-      }
-
-      if (doc && doc.exists) {
-        const u = doc.data();
-        token = u.pushToken || u.fcmToken;
-      }
+    const target = await findPushTarget(req.identity, targetUserId);
+    if (!target) {
+      return res.status(403).json({ error: "You can only notify your own patients or doctors" });
     }
+    const token = target.data().pushToken || target.data().fcmToken;
 
     if (!token) {
       console.log(`ℹ️ [Push] No push token found for user ${targetUserId}. Stored notification only.`);
       return res.json({ sent: false, reason: "Target user has no push token registered" });
     }
 
-    const payload = {
-      token: token,
-      notification: {
-        title: title,
-        body: body
-      },
-      data: {
-        ...(data || {}),
-        title: title,
-        body: body,
-        click_action: 'FLUTTER_NOTIFICATION_CLICK'
-      },
-      android: {
-        priority: 'high',
-        notification: {
-          sound: 'default',
-          channelId: 'medko_alerts',
-          priority: 'max'
-        }
-      },
-      apns: {
-        payload: {
-          aps: {
-            sound: 'default',
-            badge: 1
-          }
-        }
-      }
-    };
-
-    const response = await admin.messaging().send(payload);
+    const response = await sendPushMessage(token, title, body, data);
     console.log(`⚡️ [Push] Notification sent to user ${targetUserId}: ${response}`);
     res.json({ sent: true, messageId: response });
   } catch (error) {
@@ -192,7 +615,7 @@ app.get('/razorpay-key', (req, res) => {
 });
 
 // Create a subscription
-app.post('/create-subscription', async (req, res) => {
+app.post('/create-subscription', requireAuth, limitRequests('order', 20, 60000), async (req, res) => {
   try {
     const { plan_id } = req.body;
     
@@ -214,33 +637,451 @@ app.post('/create-subscription', async (req, res) => {
 });
 
 // Create an order supporting all international currencies (USD, BRL, EUR, GBP, INR, etc.)
-app.post('/create-order', async (req, res) => {
+// ===== SUBSCRIPTION CHECK =====
+// Doctors cannot write their own plan (see firestore.rules). The app sends its RevenueCat ID, and the
+// server asks RevenueCat whether the App Store / Google Play plan is really paid.
+const PRO_ENTITLEMENT = 'Medko Lite';
+
+async function fetchStorePlan(appUserId) {
+  const resp = await fetch('https://api.revenuecat.com/v1/subscribers/' + encodeURIComponent(appUserId), {
+    headers: { Authorization: 'Bearer ' + process.env.REVENUECAT_SECRET_KEY },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!resp.ok) throw new Error('RevenueCat answered ' + resp.status);
+  const { subscriber } = await resp.json();
+  const plan = subscriber?.entitlements?.[PRO_ENTITLEMENT];
+  if (!plan) return null;
+
+  // No end date means lifetime access; check again in a month
+  let end = Date.now() + 30 * 86400000;
+  if (plan.expires_date) {
+    end = Math.max(Date.parse(plan.expires_date), Date.parse(plan.grace_period_expires_date) || 0);
+  }
+  if (!(end > Date.now())) return null;
+  return {
+    customerId: String(subscriber.original_app_user_id || appUserId),
+    store: subscriber.subscriptions?.[plan.product_identifier]?.store || '',
+    expiresAt: new Date(end).toISOString().slice(0, 10)
+  };
+}
+
+app.post('/api/subscription/verify', requireAuth, requireOwnDoctorId, limitRequests('plan', 20, 60000), async (req, res) => {
   try {
-    if (!razorpay) {
-      return res.status(500).json({ error: "Razorpay is not initialized on the server" });
-    }
-    const { amount, currency, notes, receipt } = req.body;
-    if (!amount || isNaN(amount)) {
-      return res.status(400).json({ error: "Invalid or missing amount" });
+    const { doctorId, appUserId } = req.body;
+    if (typeof appUserId !== 'string' || !appUserId || appUserId.length > 200) throw httpError(400, "Invalid store account");
+    if (!process.env.REVENUECAT_SECRET_KEY) {
+      console.error("REVENUECAT_SECRET_KEY is not set, so subscriptions cannot be confirmed.");
+      throw httpError(503, "Subscription check is not available right now");
     }
 
-    const orderCurrency = (currency || 'INR').toUpperCase();
-    const orderOptions = {
-      amount: Math.round(Number(amount)), // smallest subunit (cents, centavos, paise)
-      currency: orderCurrency,
-      receipt: receipt || ('ads_' + Date.now()),
-      notes: notes || {}
+    let plan;
+    try {
+      plan = await fetchStorePlan(appUserId);
+    } catch (e) {
+      console.error("Subscription check failed:", e.message);
+      throw httpError(502, "Could not reach the store. Please try again.");
+    }
+    if (!plan) return res.json({ active: false });
+
+    const store = admin.firestore();
+    const doctorRef = store.collection('doctors').doc(doctorId);
+    const claimRef = store.collection('billing_accounts').doc(crypto.createHash('sha256').update(plan.customerId).digest('hex'));
+    const subscription = {
+      planId: 'pro',
+      status: 'active',
+      paymentId: plan.store.includes('app_store') ? 'apple_app_store_receipt' : 'google_play_receipt',
+      expiresAt: plan.expiresAt,
+      verifiedAt: new Date().toISOString()
     };
-
-    console.log(`⚡️ [DEBUG] Creating Razorpay Order: ${orderCurrency} ${orderOptions.amount / 100} (${orderOptions.amount} subunits)`);
-    const order = await razorpay.orders.create(orderOptions);
-    console.log(`⚡️ [DEBUG] Razorpay Order created successfully: ${order.id} [${order.currency}]`);
-    res.json(order);
+    await store.runTransaction(async tx => {
+      const [doctorSnap, claimSnap] = await Promise.all([tx.get(doctorRef), tx.get(claimRef)]);
+      if (!doctorSnap.exists) throw httpError(404, "Doctor profile not found");
+      // One purchase unlocks one doctor
+      const owner = claimSnap.exists ? claimSnap.data().doctorId : null;
+      if (owner && owner !== doctorId && (await tx.get(store.collection('doctors').doc(owner))).exists) {
+        throw httpError(409, "This subscription already belongs to another Medko account");
+      }
+      tx.set(claimRef, { doctorId, updatedAt: subscription.verifiedAt });
+      tx.update(doctorRef, { subscription });
+    });
+    res.json({ active: true, subscription });
   } catch (error) {
-    console.error("Razorpay create-order error:", error);
-    res.status(500).json({ error: error.description || error.message || "Failed to create Razorpay order" });
+    sendRouteError(res, "Subscription check", error);
   }
 });
+
+// ===== ADS PAYMENTS =====
+// One payment buys 7 days of ads. ad_orders and ad_accounts can only be reached by the server.
+const AD_WEEK_MS = 7 * 86400000;
+const ADS_NOT_PAID = "Your paid ad week is over. Please pay to start your ads again.";
+
+// Same currencies and daily budget limits as getDoctorMarketConfig() in the app
+const AD_MARKETS = [
+  { codes: ['55'], currency: 'BRL', min: 20, max: 300 },
+  { codes: ['1'], currency: 'USD', min: 5, max: 100 },
+  { codes: ['44'], currency: 'GBP', min: 5, max: 80 },
+  { codes: ['34', '33', '49', '351', '39'], currency: 'EUR', min: 5, max: 90 },
+  { codes: ['971'], currency: 'AED', min: 20, max: 350 },
+  { codes: ['966'], currency: 'SAR', min: 20, max: 350 },
+  { codes: ['52'], currency: 'MXN', min: 100, max: 2000 },
+  { codes: ['57'], currency: 'COP', min: 20000, max: 400000 },
+  { codes: ['91'], currency: 'INR', min: 300, max: 5000 }
+];
+function getAdMarket(phone) {
+  return AD_MARKETS.find(m => m.codes.some(code => String(phone).startsWith(code))) || AD_MARKETS[1];
+}
+
+// Budget + 25% fee for 7 days, in the smallest unit (paise, centavos, cents)
+function adWeekAmount(dailyBudget) {
+  return Math.round(dailyBudget * 1.25 * 7) * 100;
+}
+
+// ===== ADS CURRENCY =====
+// Google reads budgets and reports spend in the Google Ads account's own currency, while doctors
+// pay in theirs. Every amount sent to or read from Google goes through these functions.
+const RATES_FRESH_MS = 6 * 3600000;
+const RATES_USABLE_MS = 48 * 3600000; // how long saved rates may be used while the rate services are down
+const ADS_RATE_ERROR = "We could not check the exchange rate for your ads. Please try again in a few minutes.";
+let adsAccountCurrency = null; // Google never lets an account change its currency
+let savedRates = null;
+
+async function getAdsAccountCurrency(customer) {
+  if (!adsAccountCurrency) {
+    const rows = await withTimeout(customer.query('SELECT customer.currency_code FROM customer LIMIT 1'), 5000, null);
+    const code = rows?.[0]?.customer?.currency_code;
+    if (!/^[A-Z]{3}$/.test(code || '')) throw new Error("Google did not return the account currency");
+    adsAccountCurrency = code;
+  }
+  return adsAccountCurrency;
+}
+
+// How much of each currency one unit of `base` buys
+async function loadRates(base) {
+  if (savedRates && savedRates.base === base && Date.now() - savedRates.at < RATES_FRESH_MS) return savedRates.rates;
+  const getJson = async url => {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(6000) });
+    if (!resp.ok) throw new Error('answered ' + resp.status);
+    return resp.json();
+  };
+  const read = (source, name) => source
+    .then(rates => { if (!rates || typeof rates !== 'object') throw new Error('sent no rates'); return rates; })
+    .catch(e => { console.warn(`Exchange rates: ${name} failed:`, e.message); return null; });
+  const lower = base.toLowerCase();
+  const [first, second] = await Promise.all([
+    read(getJson(`https://open.er-api.com/v6/latest/${base}`).then(d => d.base_code === base && d.rates), 'open.er-api.com'),
+    read(getJson(`https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/${lower}.min.json`).then(d => d[lower]), 'currency-api')
+  ]);
+
+  const rates = {};
+  for (const { currency } of AD_MARKETS) {
+    const found = [first?.[currency], second?.[currency.toLowerCase()]].filter(n => Number.isFinite(n) && n > 0);
+    // A wrong rate would spend real money, so two services that disagree are not trusted
+    if (found.length === 2 && Math.abs(found[0] / found[1] - 1) > 0.1) {
+      console.error(`Exchange rates disagree for ${base}/${currency}:`, found);
+    } else if (found.length) {
+      rates[currency] = found[0];
+    }
+  }
+  if (first || second) {
+    savedRates = { base, rates, at: Date.now() };
+    return rates;
+  }
+  if (savedRates && savedRates.base === base && Date.now() - savedRates.at < RATES_USABLE_MS) return savedRates.rates;
+  throw new Error("no exchange rates available");
+}
+
+// Units of `currency` in one unit of the Google Ads account's currency
+async function getAdsRate(customer, currency) {
+  try {
+    const base = await getAdsAccountCurrency(customer);
+    if (currency === base) return 1;
+    const rate = (await loadRates(base))[currency];
+    if (!rate) throw new Error(`no rate for ${base}/${currency}`);
+    return rate;
+  } catch (e) {
+    console.error("Ads currency check failed:", e.message);
+    throw httpError(503, ADS_RATE_ERROR);
+  }
+}
+
+// A doctor's daily budget as the amount_micros Google expects
+async function toGoogleBudget(customer, budget, currency) {
+  const amount = Number(budget) / await getAdsRate(customer, currency);
+  // Google only accepts amounts it can bill, so round down to a whole unit, or to cents when small
+  const micros = amount >= 100 ? Math.floor(amount + 1e-6) * 1000000 : Math.floor(amount * 100 + 1e-6) * 10000;
+  if (!(micros > 0)) throw httpError(400, "Invalid budget");
+  return micros;
+}
+
+// ===== ADS CALL NUMBER =====
+// Google needs the country and the number inside that country separately.
+// Same countries as COUNTRIES_LIST in the app, with the shortest and longest number in each.
+const CALL_COUNTRIES = [
+  ['91', 'IN', 10, 10], ['55', 'BR', 10, 11], ['1', 'US', 10, 10], ['44', 'GB', 9, 10], ['971', 'AE', 8, 9],
+  ['966', 'SA', 8, 9], ['964', 'IQ', 8, 10], ['961', 'LB', 7, 8], ['61', 'AU', 9, 9], ['49', 'DE', 7, 11],
+  ['33', 'FR', 9, 9], ['34', 'ES', 9, 9], ['351', 'PT', 9, 9], ['52', 'MX', 10, 10], ['54', 'AR', 10, 11],
+  ['57', 'CO', 10, 10], ['65', 'SG', 8, 8], ['60', 'MY', 8, 10], ['63', 'PH', 8, 10], ['27', 'ZA', 9, 9],
+  ['234', 'NG', 8, 10], ['20', 'EG', 8, 10]
+].map(([code, country, min, max]) => ({ code, country, min, max }));
+// Canada shares +1 with the USA
+const CANADA_AREAS = new Set(('204 226 236 249 250 257 263 289 306 343 354 365 367 368 382 403 416 418 428 431 437 438 450 460 468 474 ' +
+  '506 514 519 548 579 581 584 587 604 613 639 647 672 683 705 709 742 753 778 780 782 807 819 825 867 873 879 902 905 942').split(' '));
+
+function callNumberIn(place, digits) {
+  let number = digits.replace(/^0+/, ''); // the 0 dialled only inside the country
+  if (place.country === 'MX' && number.length === 11 && number.startsWith('1')) number = number.slice(1); // old mobile prefix
+  if (number.length < place.min || number.length > place.max) return null;
+  return { country: place.country === 'US' && CANADA_AREAS.has(number.slice(0, 3)) ? 'CA' : place.country, number };
+}
+
+// Split a typed number into { country, number }, or null if it cannot be called.
+// `ownPhone` is the doctor's verified login number; a number typed without a country is in the same one.
+function readCallNumber(typed, ownPhone) {
+  const text = String(typed || '').replace(/\(0\)/g, '').trim();
+  const digits = text.replace(/\D/g, '');
+  const countryOf = full => CALL_COUNTRIES.find(c => full.startsWith(c.code));
+  const international = full => {
+    const place = countryOf(full);
+    return place ? callNumberIn(place, full.slice(place.code.length)) : null;
+  };
+  if (!digits) return null;
+  if (text.startsWith('+') || digits === ownPhone) return international(digits);
+  if (digits.startsWith('00')) return international(digits.slice(2));
+  const home = countryOf(String(ownPhone || ''));
+  if (!home) return null;
+  return callNumberIn(home, digits) || (digits.startsWith(home.code) ? callNumberIn(home, digits.slice(home.code.length)) : null);
+}
+
+// Show this number on the campaign's call button, replacing a different one.
+// A failure is logged only: the ads still work through their link.
+async function setCallNumber(customer, campaign, doctorId, callNumber) {
+  if (!callNumber) {
+    console.warn(`[Google Ads] No usable phone number for ${doctorId}, ads run without a call button`);
+    return;
+  }
+  try {
+    const current = (await customer.query(`
+      SELECT campaign_asset.resource_name, asset.call_asset.country_code, asset.call_asset.phone_number
+      FROM campaign_asset
+      WHERE campaign.resource_name = '${campaign}' AND campaign_asset.field_type = 'CALL' AND campaign_asset.status != 'REMOVED'
+    `)).filter(row => row.campaign_asset);
+    const isSame = row => row.asset?.call_asset?.country_code === callNumber.country &&
+      String(row.asset.call_asset.phone_number || '').replace(/\D/g, '') === callNumber.number;
+    if (!current.some(isSame)) {
+      const result = await customer.assets.create([{
+        name: `Medko_CallAsset_${doctorId}_${Date.now()}`,
+        type: 'CALL',
+        call_asset: { country_code: callNumber.country, phone_number: callNumber.number }
+      }]);
+      const asset = result.results ? result.results[0] : (Array.isArray(result) ? result[0] : result);
+      await customer.campaignAssets.create([{ campaign, asset: asset.resource_name, field_type: 'CALL' }]);
+    }
+    // Removed last, so the ad is never left without a number
+    const old = current.filter(row => !isSame(row)).map(row => row.campaign_asset.resource_name);
+    if (old.length) await customer.campaignAssets.remove(old);
+  } catch (e) {
+    console.error(`[Google Ads] Could not set the call number for ${doctorId}:`, e.message);
+  }
+}
+
+app.post('/create-order', requireAuth, limitRequests('order', 20, 60000), async (req, res) => {
+  try {
+    // Orders are only used to pay for ads. Never take money for ads that cannot run.
+    if (!getCustomer()) throw httpError(503, ADS_UNAVAILABLE);
+    if (!razorpay) throw httpError(503, "Payments are not available right now");
+
+    const notes = req.body.notes || {};
+    const { doctorId } = notes;
+    if (typeof doctorId !== 'string' || !SAFE_ID.test(doctorId) || !req.identity.doctorIds.has(doctorId)) {
+      throw httpError(403, "You can only pay for your own account");
+    }
+    // The server sets the price. An amount sent by the app is ignored.
+    const market = getAdMarket(req.identity.phone);
+    const dailyBudget = Number(notes.dailyBudget);
+    if (String(req.body.currency || market.currency).toUpperCase() !== market.currency) {
+      throw httpError(400, `Please pay in ${market.currency}`);
+    }
+    if (!Number.isInteger(dailyBudget) || dailyBudget < market.min || dailyBudget > market.max) {
+      throw httpError(400, `Daily budget must be between ${market.min} and ${market.max} ${market.currency}`);
+    }
+
+    // Older apps may send no number; their ads use the login number
+    if (notes.phone && !readCallNumber(notes.phone, req.identity.phone)) {
+      throw httpError(400, "Please check the phone number for your ads. Include the country code, for example +55.");
+    }
+    // Never take money for a budget that cannot be converted for Google
+    await toGoogleBudget(getCustomer(), dailyBudget, market.currency);
+
+    const amount = adWeekAmount(dailyBudget);
+    const order = await razorpay.orders.create({
+      amount,
+      currency: market.currency,
+      receipt: 'ads_' + Date.now(),
+      notes: {
+        doctorId,
+        doctorName: String(notes.doctorName || '').slice(0, 200),
+        phone: String(notes.phone || '').slice(0, 30),
+        location: String(notes.location || '').slice(0, 200),
+        dailyBudget,
+        weeklyTotal: amount / 100,
+        currency: market.currency
+      }
+    });
+    // Remembered so the payment is found even if the app closes right after paying
+    await admin.firestore().collection('ad_orders').doc(order.id).set({
+      doctorId, dailyBudget, amount, currency: market.currency, settled: false, createdAt: Date.now()
+    });
+    res.json(order);
+  } catch (error) {
+    sendRouteError(res, "Create order", error);
+  }
+});
+
+// The completed payment for an order, straight from Razorpay, or null
+async function findOrderPayment(orderId, amount, currency) {
+  const { items = [] } = await razorpay.orders.fetchPayments(orderId);
+  const matching = items.filter(p => p.amount === amount && p.currency === currency && !p.amount_refunded);
+  const captured = matching.find(p => p.status === 'captured');
+  if (captured) return captured;
+  const authorized = matching.find(p => p.status === 'authorized');
+  if (!authorized) return null;
+  try {
+    // Razorpay returns uncaptured money to the customer, so collect it before starting ads
+    await razorpay.payments.capture(authorized.id, amount, currency);
+  } catch (e) {
+    // Razorpay may have captured it by itself in the meantime
+    const now = await razorpay.payments.fetch(authorized.id);
+    if (now.status !== 'captured') throw new Error(e.error?.description || e.message || 'capture failed');
+  }
+  return authorized;
+}
+
+// An order made before the server kept its own list of orders
+async function findOlderOrder(doctorId) {
+  try {
+    const store = admin.firestore();
+    const orderId = (await store.collection('doctors').doc(doctorId).get()).data()?.adsConfig?.lastOrderId;
+    if (typeof orderId !== 'string' || !/^order_\w+$/.test(orderId)) return null;
+    if ((await store.collection('ad_orders').doc(orderId).get()).exists) return null;
+    const order = await razorpay.orders.fetch(orderId);
+    const dailyBudget = Number(order.notes?.dailyBudget);
+    if (order.notes?.doctorId !== doctorId || !(dailyBudget > 0) || order.amount < adWeekAmount(dailyBudget)) return null;
+    return { id: orderId, dailyBudget, amount: order.amount, currency: order.currency, older: true };
+  } catch (e) {
+    console.warn("Older ads order not usable:", e.error?.description || e.message);
+    return null;
+  }
+}
+
+// Adds newly completed payments to the doctor's account.
+// Returns { budget, currency, paidUntil } while a paid week is running, otherwise null.
+async function getPaidAdWeek(doctorId) {
+  const store = admin.firestore();
+  const accountRef = store.collection('ad_accounts').doc(doctorId);
+  let checkFailed = false;
+
+  if (razorpay) {
+    const snap = await store.collection('ad_orders').where('doctorId', '==', doctorId).where('settled', '==', false).get();
+    const orders = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+      .filter(o => o.createdAt > Date.now() - 30 * 86400000)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 10)
+      .reverse(); // oldest first, so the latest budget wins
+    const older = await findOlderOrder(doctorId);
+    if (older) orders.unshift(older);
+
+    for (const order of orders) {
+      try {
+        const payment = await findOrderPayment(order.id, order.amount, order.currency);
+        if (!payment) continue;
+        const orderRef = store.collection('ad_orders').doc(order.id);
+        await store.runTransaction(async tx => {
+          const [orderSnap, accountSnap] = await Promise.all([tx.get(orderRef), tx.get(accountRef)]);
+          if (orderSnap.exists && orderSnap.data().settled) return; // already counted
+          const now = Date.now();
+          // An older order was already used from the day it was paid
+          const bought = order.older ? Math.max(0, payment.created_at * 1000 + AD_WEEK_MS - now) : AD_WEEK_MS;
+          tx.set(orderRef, {
+            doctorId, dailyBudget: order.dailyBudget, amount: order.amount, currency: order.currency,
+            createdAt: order.createdAt || payment.created_at * 1000, settled: true, paymentId: payment.id, settledAt: now
+          });
+          if (!bought) return;
+          // Days left from an earlier payment keep their value when the budget changes
+          const account = accountSnap.exists ? accountSnap.data() : { paidUntil: 0, budget: 0 };
+          let left = Math.max(0, account.paidUntil - now) * (account.budget / order.dailyBudget);
+          if (left && account.currency !== order.currency) {
+            // The doctor moved to a number from another country
+            const customer = getCustomer();
+            if (!customer) throw new Error("Google Ads is not connected");
+            left *= await getAdsRate(customer, order.currency) / await getAdsRate(customer, account.currency);
+          }
+          tx.set(accountRef, { budget: order.dailyBudget, currency: order.currency, paidUntil: Math.round(now + bought + left) }, { merge: true });
+        });
+      } catch (e) {
+        checkFailed = true;
+        console.error(`Ads payment check failed for ${order.id}:`, e.error?.description || e.message);
+      }
+    }
+  }
+
+  const account = (await accountRef.get()).data();
+  if (account && account.paidUntil > Date.now()) {
+    return { budget: account.budget, currency: account.currency, paidUntil: account.paidUntil };
+  }
+  if (checkFailed) throw httpError(502, "Could not check your payment. Please try again in a minute.");
+  return null;
+}
+
+// Reject a budget above what was paid for. Returns the currency it was paid in.
+async function checkPaidBudget(identity, budget) {
+  if (!(Number(budget) > 0)) throw httpError(400, "Invalid budget");
+  for (const id of identity.doctorIds) {
+    const week = SAFE_ID.test(id) ? await getPaidAdWeek(id) : null;
+    if (week && Number(budget) <= week.budget) return week.currency;
+  }
+  throw httpError(402, "Please pay for this budget first");
+}
+
+// Pause a doctor's campaign and record it. Throws if Google could not be reached.
+async function stopCampaign(customer, doctorId) {
+  // Not findDoctorCampaign(): it hides errors, and an error must not look like "nothing to pause"
+  const found = await customer.query(`SELECT campaign.resource_name FROM campaign WHERE campaign.name = 'Medko_Doc_${doctorId}' AND campaign.status = 'ENABLED'`);
+  if (found.length) {
+    await customer.campaigns.update(found.map(c => ({ resource_name: c.campaign.resource_name, status: 'PAUSED' })));
+  }
+  const accountRef = admin.firestore().collection('ad_accounts').doc(doctorId);
+  if ((await accountRef.get()).exists) await accountRef.update({ running: false });
+  const list = loadAdsRegistry();
+  const entry = list.find(d => d.id === doctorId);
+  if (entry) {
+    entry.enabled = false;
+    saveAdsRegistry(list);
+  }
+}
+
+// Pause campaigns whose paid week is over
+async function pauseUnpaidAds() {
+  const customer = getCustomer();
+  if (!customer || !adminApp) return;
+  const store = admin.firestore();
+  const running = await store.collection('ad_accounts').where('running', '==', true).get();
+  for (const snap of running.docs) {
+    if (snap.data().paidUntil > Date.now()) continue;
+    try {
+      // The doctor may have paid again without reopening the ads page
+      if (await getPaidAdWeek(snap.id)) continue;
+      await stopCampaign(customer, snap.id);
+      await store.collection('doctors').doc(snap.id).update({ 'adsConfig.enabled': false })
+        .catch(e => console.warn("Ads status note:", e.message));
+      console.log(`[Google Ads] Paid week over, paused ads for ${snap.id}`);
+    } catch (e) {
+      console.error(`Could not pause ads for ${snap.id}, will retry:`, e.message);
+    }
+  }
+}
+const AD_CHECK_MS = Number(process.env.AD_CHECK_MS) || 15 * 60000;
+setInterval(() => pauseUnpaidAds().catch(e => console.error("Ads check failed:", e.message)), AD_CHECK_MS);
+setTimeout(() => pauseUnpaidAds().catch(e => console.error("Ads check failed:", e.message)), Math.min(AD_CHECK_MS, 20000));
 
 // ===== PRIVATE LOCAL ADMIN DASHBOARD =====
 const REGISTRY_FILE = path.join(__dirname, 'ads_registry.json');
@@ -530,11 +1371,31 @@ async function sendIssueReportEmail(report) {
   }
 }
 
+// There is no built-in password: remote access stays closed until ADMIN_SECRET is set
+function isAdminToken(token) {
+  const secret = process.env.ADMIN_SECRET;
+  if (!secret || typeof token !== 'string' || !token) return false;
+  const hash = value => crypto.createHash('sha256').update(value).digest();
+  return crypto.timingSafeEqual(hash(token), hash(secret));
+}
+
 function requireLocalAdmin(req, res, next) {
-  const ip = req.ip || req.connection?.remoteAddress || '';
-  const host = req.headers.host || '';
-  const isLocal = ip.includes('127.0.0.1') || ip === '::1' || ip.includes('localhost') || host.includes('localhost') || host.includes('127.0.0.1');
-  if (!isLocal) {
+  const forwarded = req.headers['x-forwarded-for'];
+  const ip = req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || '';
+  const providedToken = req.query.token || req.headers['x-admin-token'];
+
+  // Allow if valid admin secret token is provided
+  if (isAdminToken(providedToken)) {
+    return next();
+  }
+
+  // If request arrives via an external proxy (x-forwarded-for present), it is not a direct local request
+  if (forwarded) {
+    return res.status(403).send('<h2>403 Forbidden: Admin dashboard is only accessible locally or with valid admin token.</h2>');
+  }
+
+  const isLocalIp = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip.includes('127.0.0.1');
+  if (!isLocalIp) {
     return res.status(403).send('<h2>403 Forbidden: Admin dashboard is only accessible locally from this machine.</h2>');
   }
   next();
@@ -635,26 +1496,40 @@ const hasGoogleAdsCreds = !!(
   process.env.GOOGLE_ADS_MCC_CUSTOMER_ID
 );
 
+const isGoogleAdsLiveEnabled = (process.env.GOOGLE_ADS_LIVE_ENABLED === 'true') && hasGoogleAdsCreds;
+
 let googleAdsClient;
 
+function withTimeout(promise, ms = 4000, fallback = null) {
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => {
+      console.warn(`[Timeout] Google Ads operation exceeded ${ms}ms limit, falling back smoothly.`);
+      resolve(fallback);
+    }, ms);
+  });
+  return Promise.race([
+    promise.then(res => { clearTimeout(timer); return res; }).catch(err => { clearTimeout(timer); throw err; }),
+    timeout
+  ]);
+}
+
 function getCustomer() {
+  if (!isGoogleAdsLiveEnabled) {
+    return null;
+  }
   if (!googleAdsClient) {
-    if (hasGoogleAdsCreds) {
-      try {
-        console.log("⚡️ [DEBUG] Loading Google Ads API library lazily...");
-        const { GoogleAdsApi } = require('google-ads-api');
-        googleAdsClient = new GoogleAdsApi({
-          client_id: process.env.GOOGLE_ADS_CLIENT_ID,
-          client_secret: process.env.GOOGLE_ADS_CLIENT_SECRET,
-          developer_token: process.env.GOOGLE_ADS_DEVELOPER_TOKEN,
-        });
-        console.log("Google Ads API Client initialized successfully.");
-      } catch (err) {
-        console.error("Failed to initialize Google Ads client lazily:", err);
-        return null;
-      }
-    } else {
-      console.log("Google Ads API credentials missing. Running in simulated mode.");
+    try {
+      console.log("⚡️ [DEBUG] Loading Google Ads API library lazily...");
+      const { GoogleAdsApi } = require('google-ads-api');
+      googleAdsClient = new GoogleAdsApi({
+        client_id: process.env.GOOGLE_ADS_CLIENT_ID,
+        client_secret: process.env.GOOGLE_ADS_CLIENT_SECRET,
+        developer_token: process.env.GOOGLE_ADS_DEVELOPER_TOKEN,
+      });
+      console.log("Google Ads API Client initialized successfully.");
+    } catch (err) {
+      console.error("Failed to initialize Google Ads client lazily:", err);
       return null;
     }
   }
@@ -670,14 +1545,15 @@ function getCustomer() {
 
 async function findDoctorCampaign(customer, doctorId) {
   try {
-    const campaigns = await customer.query(`
+    const queryPromise = customer.query(`
       SELECT campaign.id, campaign.resource_name, campaign.status, campaign.campaign_budget 
       FROM campaign 
       WHERE campaign.name = 'Medko_Doc_${doctorId}'
     `);
-    return campaigns.length > 0 ? campaigns[0] : null;
+    const campaigns = await withTimeout(queryPromise, 3500, null);
+    return campaigns && campaigns.length > 0 ? campaigns[0] : null;
   } catch (error) {
-    console.error("Error querying campaign:", error);
+    console.error("Error querying campaign:", error.message);
     return null;
   }
 }
@@ -733,7 +1609,7 @@ async function generateDoctorKeywords(customer, specialty, location) {
       const geoResults = await customer.query(`
         SELECT geo_target_constant.resource_name 
         FROM geo_target_constant 
-        WHERE geo_target_constant.name = '${location}' AND geo_target_constant.status = 'ENABLED'
+        WHERE geo_target_constant.name = '${gaqlText(location)}' AND geo_target_constant.status = 'ENABLED'
         LIMIT 1
       `);
       if (geoResults.length > 0) {
@@ -768,15 +1644,81 @@ async function generateDoctorKeywords(customer, specialty, location) {
   }
 }
 
+// Same as plainDoctorName() in the app. Doctors often type "Dr." as part of their name. Texts that already say "Dr." use this
+// so it does not appear twice. "Drake" is left alone.
+function plainDoctorName(name) {
+  const full = String(name || '').trim();
+  return full.replace(/^(?:(?:dr\(a\)|doctor|doutora?|dra?|д-р|डॉ|د)(?:\.\s*|\s+))+/i, '') || full;
+}
+
+const ADS_UNAVAILABLE = "Google Ads is not available yet. You have not been charged.";
+
+// Lets the app hide the pay button while ads cannot run
+app.get('/doctor-ads/status', requireAuth, (req, res) => {
+  res.json({ live: !!getCustomer() });
+});
+
+// Escape text placed inside a quoted Google Ads query value
+function gaqlText(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+// Reject campaign IDs that don't belong to the signed-in doctor
+async function requireOwnCampaign(req, res, next) {
+  const campaignId = String(req.body?.campaignId || req.query.campaignId || '');
+  if (!campaignId) return res.status(400).json({ error: "Missing campaignId" });
+  const doctorIds = [...req.identity.doctorIds].filter(id => /^[\w-]+$/.test(id));
+
+  if (campaignId.startsWith('sim-')) {
+    if (doctorIds.some(id => campaignId === `sim-camp-${id}`)) return next();
+  } else if (/^\d+$/.test(campaignId)) {
+    const customer = getCustomer();
+    if (!customer) {
+      return res.status(503).json({ error: "Ads service unavailable" });
+    }
+    for (const id of doctorIds) {
+      const found = await findDoctorCampaign(customer, id);
+      if (found && String(found.campaign.id) === campaignId) {
+        req.campaignDoctorId = id;
+        return next();
+      }
+    }
+  }
+  return res.status(403).json({ error: "You can only manage your own campaign" });
+}
+
 // Toggle Campaign (Create/Enable or Pause)
-app.post('/doctor-ads/toggle', async (req, res) => {
-  const { doctorId, doctorName, specialty, city, location, customKeywords, phone, budget, enabled } = req.body;
+app.post('/doctor-ads/toggle', requireAuth, requireOwnDoctorId, async (req, res) => {
+  const { doctorId, specialty, city, location, customKeywords, phone, enabled } = req.body;
+  let budget = req.body.budget;
+  let budgetMicros = 0;
+  const callNumber = readCallNumber(phone, req.identity.phone) || readCallNumber(req.identity.phone, req.identity.phone);
+  const doctorName = plainDoctorName(req.body.doctorName);
   
   if (!doctorId) {
     return res.status(400).json({ error: "Missing doctorId" });
   }
 
+  const customer = getCustomer();
+  if (!customer && enabled) {
+    return res.status(503).json({ error: ADS_UNAVAILABLE });
+  }
+
+  // Ads only start for a week that was really paid, with the budget that was paid
+  if (enabled) {
+    try {
+      const week = await getPaidAdWeek(doctorId);
+      if (!week) throw httpError(402, ADS_NOT_PAID);
+      budget = week.budget;
+      budgetMicros = await toGoogleBudget(customer, week.budget, week.currency);
+    } catch (error) {
+      return sendRouteError(res, "Ads payment check", error);
+    }
+  }
+  const markRunning = running => admin.firestore().collection('ad_accounts').doc(doctorId).set({ running }, { merge: true });
+
   // Update live registry for Admin Dashboard
+  const recordStatus = (isRunning) => {
   try {
     const list = loadAdsRegistry();
     let doc = list.find(d => d.id === doctorId);
@@ -788,14 +1730,14 @@ app.post('/doctor-ads/toggle', async (req, res) => {
         location: location || city || '',
         phone: phone || '',
         dailyBudget: budget || 300,
-        enabled: !!enabled,
+        enabled: isRunning,
         spend: 0,
         reach: 0,
         conversions: 0
       };
       list.push(doc);
     } else {
-      doc.enabled = !!enabled;
+      doc.enabled = isRunning;
       if (budget) doc.dailyBudget = budget;
       if (location || city) doc.location = location || city;
       if (phone) doc.phone = phone;
@@ -806,25 +1748,30 @@ app.post('/doctor-ads/toggle', async (req, res) => {
   } catch (regErr) {
     console.error("Registry update note:", regErr.message);
   }
+  };
 
-  const customer = getCustomer();
-  
-  // Use simulated mode if not configured
+  // Nothing can be running while ads are not connected, so pausing always succeeds
   if (!customer) {
-    console.log(`[SIMULATION] Toggling ads for Doctor ${doctorId} to ${enabled ? 'ENABLED' : 'PAUSED'}. Location: ${location || city}`);
-    return res.json({
-      campaignId: `sim-camp-${doctorId}`,
-      resourceName: `customers/1712784168/campaigns/sim-camp-${doctorId}`,
-      status: enabled ? 'ENABLED' : 'PAUSED',
-      simulated: true
-    });
+    recordStatus(false);
+    return res.json({ campaignId: null, status: 'PAUSED', enabled: false });
   }
 
   try {
     const existingCampaign = await findDoctorCampaign(customer, doctorId);
 
     if (enabled) {
+      // Marked first, so the campaign is always paused when the week ends
+      await markRunning(true);
       if (existingCampaign) {
+        // The daily budget may have changed with this payment
+        await customer.campaignBudgets.update([
+          {
+            resource_name: existingCampaign.campaign.campaign_budget,
+            amount_micros: budgetMicros,
+          }
+        ]);
+        // So may the phone number
+        await setCallNumber(customer, existingCampaign.campaign.resource_name, doctorId, callNumber);
         // Enable existing campaign
         await customer.campaigns.update([
           {
@@ -832,6 +1779,7 @@ app.post('/doctor-ads/toggle', async (req, res) => {
             status: 'ENABLED',
           }
         ]);
+        recordStatus(!!enabled);
         return res.json({
           campaignId: existingCampaign.campaign.id,
           resourceName: existingCampaign.campaign.resource_name,
@@ -844,7 +1792,7 @@ app.post('/doctor-ads/toggle', async (req, res) => {
         // 1. Create Budget
         const budgetResult = await customer.campaignBudgets.create([{
           name: `Medko_Budget_${doctorId}_${Date.now()}`,
-          amount_micros: (budget || 300) * 1000000,
+          amount_micros: budgetMicros,
           delivery_method: 'STANDARD',
           explicitly_shared: false,
         }]);
@@ -926,28 +1874,7 @@ app.post('/doctor-ads/toggle', async (req, res) => {
         }
 
         // 2.7 Attach Direct Call Asset (Mobile Direct Call)
-        const docPhone = (phone || '9693186322').replace(/^\+91/, '').replace(/\s+/g, '');
-        try {
-          const assetResult = await customer.assets.create([{
-            name: `Medko_CallAsset_${doctorId}_${Date.now()}`,
-            type: 'CALL',
-            call_asset: {
-              country_code: 'IN',
-              phone_number: docPhone,
-            }
-          }]);
-          const assetRes = assetResult.results ? assetResult.results[0] : (Array.isArray(assetResult) ? assetResult[0] : assetResult);
-          const assetResourceName = assetRes.resource_name;
-
-          await customer.campaignAssets.create([{
-            campaign: campaignResourceName,
-            asset: assetResourceName,
-            field_type: 'CALL',
-          }]);
-          console.log(`[Google Ads] Attached direct Mobile Call Asset (+91 ${docPhone}) to campaign`);
-        } catch (assetErr) {
-          console.error("Error attaching Call Asset:", assetErr.message);
-        }
+        await setCallNumber(customer, campaignResourceName, doctorId, callNumber);
 
         // 3. Create Ad Group
         const adGroupResult = await customer.adGroups.create([{
@@ -1059,6 +1986,7 @@ app.post('/doctor-ads/toggle', async (req, res) => {
 
         const parts = campaignResourceName.split('/');
         const id = parts[parts.length - 1];
+        recordStatus(true);
 
         return res.json({
           campaignId: id,
@@ -1075,38 +2003,33 @@ app.post('/doctor-ads/toggle', async (req, res) => {
             status: 'PAUSED',
           }
         ]);
+        await markRunning(false);
+        recordStatus(!!enabled);
         return res.json({
           campaignId: existingCampaign.campaign.id,
           resourceName: existingCampaign.campaign.resource_name,
           status: 'PAUSED'
         });
       } else {
-        // Gracefully handle if the campaign doesn't exist in Google Ads (e.g. simulated or never created)
+        // Gracefully handle if the campaign doesn't exist in Google Ads (e.g. never created)
         console.log(`[Google Ads] Campaign for Doctor ${doctorId} not found on Google Ads to pause. Treating as already paused.`);
+        recordStatus(!!enabled);
         return res.json({
-          campaignId: `sim-camp-${doctorId}`,
-          resourceName: `customers/1712784168/campaigns/sim-camp-${doctorId}`,
+          campaignId: null,
           status: 'PAUSED',
-          simulated: true,
           info: "Campaign not found in Google Ads; handled gracefully."
         });
       }
     }
   } catch (error) {
     console.error("Google Ads Toggle Error:", error);
-    // Fall back to simulation on error so developer doesn't get blocked
-    return res.json({
-      campaignId: `sim-camp-${doctorId}`,
-      resourceName: `customers/1712784168/campaigns/sim-camp-${doctorId}`,
-      status: enabled ? 'ENABLED' : 'PAUSED',
-      simulated: true,
-      error: error.message
-    });
+    recordStatus(false);
+    return res.status(502).json({ error: "Google Ads could not process this change. Please try again or contact info@medko.app." });
   }
 });
 
 // Update Campaign Settings (Budget, Location, Custom Keywords)
-app.post('/doctor-ads/update-settings', async (req, res) => {
+app.post('/doctor-ads/update-settings', requireAuth, requireOwnCampaign, async (req, res) => {
   const { campaignId, budget, location, specialty } = req.body;
   
   if (!campaignId) {
@@ -1115,13 +2038,15 @@ app.post('/doctor-ads/update-settings', async (req, res) => {
 
   const customer = getCustomer();
   
-  // Use simulated mode if not configured or if campaign is a simulation campaign
-  if (!customer || campaignId.startsWith('sim-')) {
-    console.log(`[SIMULATION] Updating settings for campaign ${campaignId}: Budget ₹${budget}/day, Location: ${location}`);
-    return res.json({ success: true, budget, location, simulated: true });
+  // Not connected, or a campaign ID left over from the old pretend mode
+  if (!customer || String(campaignId).startsWith('sim-')) {
+    return res.status(503).json({ error: ADS_UNAVAILABLE });
   }
 
   try {
+    const budgetMicros = budget
+      ? await toGoogleBudget(customer, budget, await checkPaidBudget(req.identity, budget))
+      : 0;
     const campaigns = await customer.query(`
       SELECT campaign.campaign_budget, campaign.resource_name
       FROM campaign 
@@ -1140,7 +2065,7 @@ app.post('/doctor-ads/update-settings', async (req, res) => {
       await customer.campaignBudgets.update([
         {
           resource_name: budgetResourceName,
-          amount_micros: parseInt(budget, 10) * 1000000,
+          amount_micros: budgetMicros,
         }
       ]);
     }
@@ -1153,7 +2078,7 @@ app.post('/doctor-ads/update-settings', async (req, res) => {
         const geoResults = await customer.query(`
           SELECT geo_target_constant.resource_name 
           FROM geo_target_constant 
-          WHERE geo_target_constant.name = '${location}' AND geo_target_constant.status = 'ENABLED'
+          WHERE geo_target_constant.name = '${gaqlText(location)}' AND geo_target_constant.status = 'ENABLED'
           LIMIT 1
         `);
         if (geoResults.length > 0) {
@@ -1222,15 +2147,16 @@ app.post('/doctor-ads/update-settings', async (req, res) => {
 
     res.json({ success: true, budget, location });
   } catch (error) {
+    if (error.status) return sendRouteError(res, "Ads settings", error);
     console.error("Google Ads Update Settings Error:", error);
-    // Return mock success on error
-    return res.json({ success: true, budget, location, simulated: true, error: error.message });
+    return res.status(502).json({ error: "Google Ads could not save these settings. Please try again." });
   }
 });
 
 // Update Campaign Budget (Legacy endpoint kept for safety)
-app.post('/doctor-ads/budget', async (req, res) => {
-  const { campaignId, budget } = req.body;
+app.post('/doctor-ads/budget', requireAuth, requireOwnCampaign, async (req, res) => {
+  const campaignId = req.body.campaignId;
+  const budget = Number(req.body.budget || req.body.dailyBudget);
   
   if (!campaignId || !budget) {
     return res.status(400).json({ error: "Missing campaignId or budget" });
@@ -1238,13 +2164,13 @@ app.post('/doctor-ads/budget', async (req, res) => {
 
   const customer = getCustomer();
   
-  // Use simulated mode if not configured or if campaign is a simulation campaign
-  if (!customer || campaignId.startsWith('sim-')) {
-    console.log(`[SIMULATION] Updating budget for campaign ${campaignId} to ₹${budget}/day`);
-    return res.json({ success: true, budget, simulated: true });
+  // Not connected, or a campaign ID left over from the old pretend mode
+  if (!customer || String(campaignId).startsWith('sim-')) {
+    return res.status(503).json({ error: ADS_UNAVAILABLE });
   }
 
   try {
+    const budgetMicros = await toGoogleBudget(customer, budget, await checkPaidBudget(req.identity, budget));
     const campaigns = await customer.query(`
       SELECT campaign.campaign_budget 
       FROM campaign 
@@ -1260,19 +2186,20 @@ app.post('/doctor-ads/budget', async (req, res) => {
     await customer.campaignBudgets.update([
       {
         resource_name: budgetResourceName,
-        amount_micros: parseInt(budget, 10) * 1000000,
+        amount_micros: budgetMicros,
       }
     ]);
 
     res.json({ success: true, budget });
   } catch (error) {
+    if (error.status) return sendRouteError(res, "Ads budget", error);
     console.error("Google Ads Budget Error:", error);
-    return res.json({ success: true, budget, simulated: true, error: error.message });
+    return res.status(502).json({ error: "Google Ads could not save this budget. Please try again." });
   }
 });
 
 // Get Campaign Metrics (Impressions, Clicks, Spend)
-app.get('/doctor-ads/metrics', async (req, res) => {
+app.get('/doctor-ads/metrics', requireAuth, requireOwnCampaign, async (req, res) => {
   const { campaignId } = req.query;
   
   if (!campaignId) {
@@ -1281,20 +2208,9 @@ app.get('/doctor-ads/metrics', async (req, res) => {
 
   const customer = getCustomer();
   
-  // Use simulated mode if not configured or if campaign is simulation
-  if (!customer || campaignId.startsWith('sim-')) {
-    // Generate stable-looking mock data based on campaignId
-    const seed = campaignId.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-    const mockReach = 2500 + (seed % 10) * 450 + Math.floor(Math.random() * 20);
-    const mockConversions = 120 + (seed % 5) * 40 + Math.floor(Math.random() * 4);
-    const mockSpend = 750 + (seed % 8) * 320 + Math.floor(Math.random() * 10);
-    
-    return res.json({
-      spend: mockSpend,
-      reach: mockReach,
-      conversions: mockConversions,
-      simulated: true
-    });
+  // No campaign is running, so there is nothing to report
+  if (!customer || String(campaignId).startsWith('sim-')) {
+    return res.json({ spend: 0, reach: 0, conversions: 0, live: false });
   }
 
   try {
@@ -1314,29 +2230,29 @@ app.get('/doctor-ads/metrics', async (req, res) => {
     }
 
     const metrics = results[0].metrics || {};
-    const costMicros = metrics.cost_micros || 0;
-    
+    const cost = (Number(metrics.cost_micros) || 0) / 1000000;
+    let spend = 0;
+    if (cost) {
+      // Shown to the doctor in the currency they paid in
+      const account = (await admin.firestore().collection('ad_accounts').doc(req.campaignDoctorId).get()).data();
+      spend = Math.round(cost * await getAdsRate(customer, account?.currency || getAdMarket(req.identity.phone).currency));
+    }
+
     res.json({
-      spend: Math.round(costMicros / 1000000),
+      spend,
       reach: metrics.impressions || 0,
       conversions: metrics.clicks || 0,
     });
   } catch (error) {
+    if (error.status) return sendRouteError(res, "Ads results", error);
     console.error("Google Ads Metrics Error:", error);
-    // Return fallback mock data on error
-    return res.json({
-      spend: 1450,
-      reach: 4890,
-      conversions: 210,
-      simulated: true,
-      error: error.message
-    });
+    return res.status(502).json({ error: "Could not load results from Google Ads" });
   }
 });
 
 const crypto = require('crypto');
 
-function createFirebaseCustomToken(uid, serviceAccount) {
+function createFirebaseCustomToken(uid, serviceAccount, claims = {}) {
   if (!serviceAccount || !serviceAccount.client_email || !serviceAccount.private_key) {
     throw new Error("Firebase Service Account credentials not configured on server (set FIREBASE_SERVICE_ACCOUNT in env or add service-account.json).");
   }
@@ -1352,7 +2268,8 @@ function createFirebaseCustomToken(uid, serviceAccount) {
     aud: "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit",
     iat: now,
     exp: now + 3600, // 1 hour expiration
-    uid: uid
+    uid: uid,
+    claims: claims
   };
 
   const base64UrlEncode = (str) => {
@@ -1418,6 +2335,9 @@ function postMSG91(urlPath, body) {
         }
       });
     });
+    req.setTimeout(10000, () => {
+      req.destroy(new Error('MSG91 request timed out after 10s'));
+    });
     req.on('error', reject);
     req.write(postData);
     req.end();
@@ -1436,204 +2356,228 @@ function extractCleanPhone(phone, countryCode, fullPhone) {
   return clean;
 }
 
-// Whitelisted test/demo phone numbers (for development, Apple App Review, Google Play Review, and QA)
-const WHITELISTED_TEST_NUMBERS = [
-  '559551583801',   // Brazil test number (+55 9551583801)
-  '9551583801',
-  '15551234567',    // US standard test (+1 555-123-4567)
-  '5551234567',
-  '15555555555',
-  '5555555555',
-  '919999999999',   // India standard demo (+91 9999999999)
-  '9999999999',
-  '1234567890'
-];
-
-function isTestNumber(cleanPhone) {
-  if (!cleanPhone) return false;
-  const digits = cleanPhone.replace(/\D/g, '');
-  for (const t of WHITELISTED_TEST_NUMBERS) {
-    if (digits === t || digits.endsWith(t) || t.endsWith(digits)) return true;
+// In-memory rate limiting for OTP dispatch and verification attempts
+const otpRateLimits = new Map();
+function checkOtpRateLimit(key, maxAttempts = 6, windowMs = 60000) {
+  const now = Date.now();
+  const record = otpRateLimits.get(key) || { count: 0, resetAt: now + windowMs };
+  if (now > record.resetAt) {
+    record.count = 1;
+    record.resetAt = now + windowMs;
+  } else {
+    record.count += 1;
   }
-  if (digits.startsWith('1555') || digits.startsWith('555')) return true;
-  return false;
+  if (otpRateLimits.size > 5000) {
+    for (const [k, v] of otpRateLimits) if (now > v.resetAt) otpRateLimits.delete(k);
+  }
+  otpRateLimits.set(key, record);
+  return record.count <= maxAttempts;
 }
 
+// Sandbox/demo numbers (country code + number). Full matches only: a partial match would let
+// anyone log in to a real number that happens to end in the same digits.
+// The only number that logs in without a real SMS (code 1234), for app store reviewers.
+// Anyone can use it, so never keep real patients in that account.
+const DEMO_TEST_NUMBERS = ['919999999999'];
+function isAllowedDemoNumber(cleanPhone) {
+  return DEMO_TEST_NUMBERS.includes(cleanPhone);
+}
+
+// The request ID given to the app is signed together with the phone number and role, so a code
+// sent to one number can never be used to log in as another. Being signed rather than stored,
+// it survives server restarts.
+const OTP_TTL_MS = 10 * 60 * 1000;
+const usedOtpRequests = new Map();
+
+function signOtpPayload(payload) {
+  const secret = serviceAccount && serviceAccount.private_key;
+  if (!secret) throw httpError(503, "Login service unavailable");
+  return crypto.createHmac('sha256', secret).update('medko-otp-request:' + payload).digest('base64url');
+}
+
+function sealOtpRequest(gatewayReqId, phone, role) {
+  const payload = Buffer.from(JSON.stringify({
+    r: gatewayReqId, p: phone, o: role, e: Date.now() + OTP_TTL_MS
+  })).toString('base64url');
+  return payload + '.' + signOtpPayload(payload);
+}
+
+function openOtpRequest(reqId, role) {
+  const invalid = () => httpError(400, "Invalid or expired OTP session. Please request a new OTP.");
+  const [payload, signature, extra] = String(reqId).split('.');
+  if (!payload || !signature || extra !== undefined) throw invalid();
+  const expected = Buffer.from(signOtpPayload(payload));
+  const actual = Buffer.from(signature);
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) throw invalid();
+  const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  if (data.o !== role || Date.now() > data.e || usedOtpRequests.has(payload)) throw invalid();
+  return { gatewayReqId: data.r, phone: data.p, expiresAt: data.e, key: payload };
+}
+
+async function sendOtp(req, res, role) {
+  const { phone, countryCode, fullPhone } = req.body;
+  if (!phone && !fullPhone) throw httpError(400, "Phone number is required");
+  const cleanPhone = extractCleanPhone(phone, countryCode, fullPhone);
+
+  if (!checkOtpRateLimit(`send_${role}_${cleanPhone}`, 5, 60000) ||
+      !checkOtpRateLimit(`send_ip_${req.ip}`, 30, 60000)) {
+    throw httpError(429, "Too many OTP requests. Please wait a minute before retrying.");
+  }
+
+  if (isAllowedDemoNumber(cleanPhone)) {
+    return res.json({
+      success: true,
+      reqId: sealOtpRequest('demo_' + crypto.randomBytes(6).toString('hex'), cleanPhone, role),
+      mockOtp: "1234",
+      simulated: true
+    });
+  }
+
+  // Never fall back to a fixed code for real numbers
+  if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) throw httpError(503, "SMS service is not configured");
+
+  const data = await postMSG91('/api/v5/widget/sendOtp', {
+    widgetId: MSG91_WIDGET_ID,
+    identifier: cleanPhone
+  });
+  const gatewayReqId = data.reqId || (data.type === 'success' && data.message);
+  if (!gatewayReqId) {
+    console.warn(`MSG91 ${role} send OTP rejected:`, data.message || data.error);
+    throw httpError(400, data.message || "Failed to send OTP via MSG91");
+  }
+  res.json({ success: true, reqId: sealOtpRequest(gatewayReqId, cleanPhone, role) });
+}
+
+// Returns the phone number proven by the code; throws if anything doesn't match
+async function verifyOtp(req, role) {
+  const { reqId, otp, phone, countryCode, fullPhone } = req.body;
+  if (!reqId || !otp) throw httpError(400, "reqId and otp are required");
+
+  const session = openOtpRequest(reqId, role);
+  if ((phone || fullPhone) && extractCleanPhone(phone, countryCode, fullPhone) !== session.phone) {
+    throw httpError(403, "Unauthorized: Request ID does not match the provided phone number.");
+  }
+  // Codes have 4 digits, so guesses must be strictly limited
+  if (!checkOtpRateLimit('verify_req_' + session.key, 6, OTP_TTL_MS) ||
+      !checkOtpRateLimit(`verify_${role}_${session.phone}`, 15, OTP_TTL_MS)) {
+    throw httpError(429, "Too many verification attempts. Please request a new OTP later.");
+  }
+
+  if (isAllowedDemoNumber(session.phone)) {
+    if (String(otp) !== '1234') throw httpError(400, "Invalid OTP code");
+  } else {
+    if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) throw httpError(503, "SMS service is not configured");
+    const data = await postMSG91('/api/v5/widget/verifyOtp', {
+      widgetId: MSG91_WIDGET_ID,
+      reqId: session.gatewayReqId,
+      otp: String(otp)
+    });
+    if (data.type !== 'success' && data.status !== 'success') {
+      throw httpError(400, data.message || "Invalid OTP code");
+    }
+  }
+  return session;
+}
+
+// One-time use: a code that has been accepted cannot be replayed
+function consumeOtpRequest(session) {
+  if (usedOtpRequests.has(session.key)) throw httpError(400, "Invalid or expired OTP session. Please request a new OTP.");
+  const now = Date.now();
+  for (const [k, expiresAt] of usedOtpRequests) if (now > expiresAt) usedOtpRequests.delete(k);
+  usedOtpRequests.set(session.key, session.expiresAt);
+}
+
+function sendRouteError(res, label, error) {
+  if (!error.status) console.error(`${label}:`, error);
+  res.status(error.status || 500).json({ error: error.status ? error.message : "Something went wrong. Please try again." });
+}
+
+function loginResponse(identity) {
+  return {
+    success: true,
+    customToken: createFirebaseCustomToken('doc_' + identity.phone, serviceAccount, identityClaims(identity)),
+    profile: {
+      doctorId: identity.doctorId,
+      patientIds: identity.patientIds,
+      demo: isAllowedDemoNumber(identity.phone)
+    }
+  };
+}
+
+// Login (used by both doctors and patients)
 app.post('/api/send-doctor-otp', async (req, res) => {
   try {
-    const { phone, countryCode, fullPhone } = req.body;
-    if (!phone && !fullPhone) {
-      return res.status(400).json({ error: "Phone number is required" });
-    }
-
-    const cleanPhone = extractCleanPhone(phone, countryCode, fullPhone);
-    console.log(`⚡️ [DEBUG] Doctor OTP requested for: ${cleanPhone}`);
-
-    if (isTestNumber(cleanPhone) || !MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
-      console.log(`⚡️ [TEST BYPASS] Whitelisted test number detected: ${cleanPhone}. Simulating instant OTP 1234`);
-      return res.json({ 
-        success: true, 
-        reqId: "mock_doc_req_" + Date.now(), 
-        mockOtp: "1234",
-        simulated: true 
-      });
-    }
-
-    const data = await postMSG91('/api/v5/widget/sendOtp', {
-      widgetId: MSG91_WIDGET_ID,
-      identifier: cleanPhone
-    });
-
-    console.log("⚡️ [DEBUG] MSG91 Doctor Send OTP response:", data);
-
-    if (data.type === 'success' || data.reqId || data.message) {
-      res.json({ success: true, reqId: data.reqId || data.message });
-    } else {
-      res.status(400).json({ error: data.message || "Failed to send doctor OTP via MSG91" });
-    }
+    await sendOtp(req, res, 'doctor');
   } catch (error) {
-    console.error("MSG91 Doctor Send OTP Error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    sendRouteError(res, "Login Send OTP Error", error);
   }
 });
 
 app.post('/api/verify-doctor-otp', async (req, res) => {
   try {
-    const { reqId, otp, phone, countryCode, fullPhone } = req.body;
-    if (!reqId || !otp || (!phone && !fullPhone)) {
-      return res.status(400).json({ error: "reqId, otp and phone are required" });
-    }
-
-    const cleanPhone = extractCleanPhone(phone, countryCode, fullPhone);
-    const formattedPhone = '+' + cleanPhone;
-
-    console.log(`⚡️ [DEBUG] Verifying doctor OTP: ${otp} for reqId: ${reqId}, phone: ${formattedPhone}`);
-
-    let verified = false;
-
-    if (reqId.startsWith('mock_doc_req_') || isTestNumber(cleanPhone)) {
-      if (otp === '1234' || otp === '123456') {
-        verified = true;
-      } else {
-        return res.status(400).json({ error: "Invalid OTP code. For test accounts, enter 1234" });
-      }
-    } else {
-      if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
-        return res.status(500).json({ error: "MSG91 Credentials not configured" });
-      }
-
-      const data = await postMSG91('/api/v5/widget/verifyOtp', {
-        widgetId: MSG91_WIDGET_ID,
-        reqId: reqId,
-        otp: otp
-      });
-
-      console.log("⚡️ [DEBUG] MSG91 Doctor Verify OTP response:", data);
-
-      if (data.type === 'success' || data.status === 'success') {
-        verified = true;
-      } else {
-        return res.status(400).json({ error: data.message || "Invalid OTP code" });
-      }
-    }
-
-    if (verified) {
-      // Offline deterministic UID generation based on the clean phone number
-      const uid = 'doc_' + cleanPhone;
-      console.log(`⚡️ [DEBUG] Generating offline Custom Token for doctor uid: ${uid}`);
-
-      // Mint Firebase custom token (offline cryptographic signature using private key)
-      const customToken = createFirebaseCustomToken(uid, serviceAccount);
-      console.log(`⚡️ [DEBUG] Minted Custom Token successfully: ${uid}`);
-
-      res.json({ success: true, customToken });
-    }
+    if (!adminApp) throw httpError(503, "Login service unavailable");
+    const session = await verifyOtp(req, 'doctor');
+    consumeOtpRequest(session);
+    res.json(loginResponse(await resolveIdentity(session.phone)));
   } catch (error) {
-    console.error("Doctor Verify OTP and Mint Token Error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    sendRouteError(res, "Login Verify OTP Error", error);
   }
 });
 
-app.post('/api/send-patient-otp', async (req, res) => {
+// Give an already signed-in user a token with up-to-date record IDs (app updated, or a doctor
+// added them as a patient since they logged in)
+app.post('/api/refresh-session', requireAuth, limitRequests('refresh', 20, 60000), async (req, res) => {
   try {
-    const { phone, countryCode, fullPhone } = req.body;
-    if (!phone && !fullPhone) {
-      return res.status(400).json({ error: "Phone number is required" });
+    if (!req.identity.phone || req.identity.uid !== 'doc_' + req.identity.phone) {
+      throw httpError(401, "Please sign in again");
     }
-
-    const cleanPhone = extractCleanPhone(phone, countryCode, fullPhone);
-    console.log(`⚡️ [DEBUG] Patient OTP requested for: ${cleanPhone}`);
-
-    if (isTestNumber(cleanPhone) || !MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
-      console.log(`⚡️ [TEST BYPASS] Whitelisted test patient number detected: ${cleanPhone}. Simulating instant OTP 1234`);
-      return res.json({ 
-        success: true, 
-        reqId: "mock_req_" + Date.now(), 
-        mockOtp: "1234",
-        simulated: true 
-      });
-    }
-
-    const data = await postMSG91('/api/v5/widget/sendOtp', {
-      widgetId: MSG91_WIDGET_ID,
-      identifier: cleanPhone
-    });
-
-    console.log("⚡️ [DEBUG] MSG91 Send OTP response:", data);
-
-    if (data.type === 'success' || data.reqId || data.message) {
-      res.json({ success: true, reqId: data.reqId || data.message });
-    } else {
-      res.status(400).json({ error: data.message || "Failed to send OTP via MSG91" });
-    }
+    res.json(loginResponse(await resolveIdentity(req.identity.phone)));
   } catch (error) {
-    console.error("MSG91 Send OTP Error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    sendRouteError(res, "Refresh Session Error", error);
   }
 });
 
-app.post('/api/verify-patient-otp', async (req, res) => {
+// Patient verification, used by a signed-in doctor when adding a patient. Demo numbers send no
+// SMS and expose no data, so they stay open for the local preview.
+function requireAuthUnlessDemo(req, res, next) {
+  const { phone, countryCode, fullPhone } = req.body;
+  if (isAllowedDemoNumber(extractCleanPhone(phone, countryCode, fullPhone)) && !req.headers.authorization) return next();
+  return requireAuth(req, res, next);
+}
+
+app.post('/api/send-patient-otp', requireAuthUnlessDemo, async (req, res) => {
   try {
-    const { reqId, otp } = req.body;
-    if (!reqId || !otp) {
-      return res.status(400).json({ error: "reqId and otp are required" });
-    }
+    await sendOtp(req, res, 'patient');
+  } catch (error) {
+    sendRouteError(res, "Patient Send OTP Error", error);
+  }
+});
 
-    console.log(`⚡️ [DEBUG] Verifying patient OTP: ${otp} for reqId: ${reqId}`);
+app.post('/api/verify-patient-otp', requireAuthUnlessDemo, async (req, res) => {
+  try {
+    const session = await verifyOtp(req, 'patient');
+    consumeOtpRequest(session);
 
-    if (reqId.startsWith('mock_req_') || (req.body.phone && isTestNumber(req.body.phone))) {
-      if (otp === '1234' || otp === '123456') {
-        return res.json({ success: true });
-      } else {
-        return res.status(400).json({ error: "Invalid OTP code. For test accounts, enter 1234" });
+    // Link an existing patient record to this doctor, now that the patient has agreed by
+    // sharing their code. Database rules don't let doctors do this themselves.
+    const { linkPatientId, doctorId } = req.body;
+    let linked = false;
+    if (linkPatientId && req.identity && req.identity.doctorIds.has(doctorId)) {
+      const ref = admin.firestore().collection('patients').doc(String(linkPatientId));
+      const patient = await ref.get();
+      if (patient.exists && recordMatchesPhone(patient.data(), session.phone)) {
+        await ref.update({ doctorIds: admin.firestore.FieldValue.arrayUnion(doctorId) });
+        linked = true;
       }
     }
-
-    if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) {
-      return res.status(500).json({ error: "MSG91 Credentials not configured" });
-    }
-
-    const data = await postMSG91('/api/v5/widget/verifyOtp', {
-      widgetId: MSG91_WIDGET_ID,
-      reqId: reqId,
-      otp: otp
-    });
-
-    console.log("⚡️ [DEBUG] MSG91 Verify OTP response:", data);
-
-    if (data.type === 'success' || data.status === 'success') {
-      res.json({ success: true });
-    } else {
-      res.status(400).json({ error: data.message || "Invalid OTP code" });
-    }
+    res.json({ success: true, linked });
   } catch (error) {
-    console.error("MSG91 Verify OTP Error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    sendRouteError(res, "Patient Verify OTP Error", error);
   }
 });
 
 // ===== GEMINI AI CUSTOMER SUPPORT GATEWAY =====
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'AIzaSyBpMas0co57hHNPQmgdR3eMgeQntlRhU3A';
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 
 const MEDKO_SYSTEM_INSTRUCTION = `You are the Medko AI Customer Support Assistant (Assistente Virtual Medko). Medko is a modern clinical practice and patient management platform operating in Brazil, India, the USA, and globally.
 
@@ -1670,17 +2614,13 @@ GUIDELINES & ESCALATION RULES:
 - NEVER invent or output fake phone numbers, placeholder numbers (like +91 99999 99999), or unverified links. For human support, exclusively provide the official email: info@medko.app.
 - Do not provide direct emergency medical diagnosis; if a patient describes severe life-threatening symptoms (chest pain, shortness of breath, severe trauma), instruct them to call local emergency services immediately (SAMU 192 in Brazil, 112 in India, 911 in the US).`;
 
-app.post('/api/ai-support', async (req, res) => {
+app.post('/api/ai-support', limitRequests('ai', 15, 60000), async (req, res) => {
   try {
     const { message, history, userRole, userName, lang } = req.body;
     if (!message || typeof message !== 'string') {
       return res.status(400).json({ error: "Message is required" });
     }
 
-    const apiKey = GEMINI_API_KEY || process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({ error: "Gemini API key not configured on server" });
-    }
 
     // Prepare contents array with conversation history
     const contents = [];
@@ -1714,22 +2654,27 @@ app.post('/api/ai-support', async (req, res) => {
       }
     };
 
-    const modelsToTry = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-flash-latest'];
+    // Without a key the fallback reply below points people to the support team
+    const modelsToTry = GEMINI_API_KEY ? ['gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro'] : [];
     let replyText = null;
-    let lastError = null;
+    let lastError = GEMINI_API_KEY ? null : "GEMINI_API_KEY is not set";
 
     for (const model of modelsToTry) {
       try {
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
         let fetchFn = globalThis.fetch;
         if (!fetchFn) {
           try { fetchFn = require('node-fetch'); } catch (e) {}
         }
+        const controller = new AbortController();
+        const geminiTimeout = setTimeout(() => controller.abort(), 8000);
         const resp = await fetchFn(geminiUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: controller.signal
         });
+        clearTimeout(geminiTimeout);
 
         const data = await resp.json();
         if (data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
@@ -1744,10 +2689,16 @@ app.post('/api/ai-support', async (req, res) => {
     }
 
     if (!replyText) {
-      console.error("Gemini AI Support Error:", lastError);
-      return res.status(500).json({ 
-        error: "Failed to generate AI response: " + (lastError || "Unknown error") 
-      });
+      console.warn("Gemini AI API fallback triggered:", lastError);
+      let fallback = "Hello! I am Medko's virtual assistant. For immediate assistance with appointments, digital prescriptions, or account support, please email our team directly at info@medko.app or reach out to your doctor via WhatsApp!";
+      if (lang === 'pt') {
+        fallback = "Olá! Sou o Assistente Virtual da Medko. Para suporte imediato sobre consultas, receitas digitais ou sua conta, por favor envie um e-mail para info@medko.app ou nos chame no WhatsApp!";
+      } else if (lang === 'es') {
+        fallback = "¡Hola! Soy el Asistente Virtual de Medko. Para asistencia inmediata con citas, recetas médicas o su cuenta, escríbanos a info@medko.app o por WhatsApp.";
+      } else if (lang === 'hi') {
+        fallback = "नमस्ते! मैं मेडको का वर्चुअल असिस्टेंट हूँ। अपॉइंटमेंट, डिजिटल पर्चे या सहायता के लिए कृपया हमें सीधे info@medko.app पर ईमेल करें या व्हाट्सएप पर संपर्क करें।";
+      }
+      return res.json({ reply: fallback });
     }
 
     res.json({ reply: replyText });
@@ -1758,12 +2709,12 @@ app.post('/api/ai-support', async (req, res) => {
 });
 
 // ===== EXPERT AD SETUP LEAD ENDPOINT =====
-app.post('/api/expert-ad-request', async (req, res) => {
+app.post('/api/expert-ad-request', requireAuth, limitRequests('lead', 5, 60000), async (req, res) => {
   try {
     const { doctorId, doctorName, email, whatsapp, city, specialty, budgetTier, lang, timestamp } = req.body;
     const leadRecord = {
       doctorId: doctorId || null,
-      doctorName: doctorName || 'Doctor',
+      doctorName: plainDoctorName(doctorName) || 'Doctor',
       email: email || '',
       whatsapp: whatsapp || null,
       city: city || '',
@@ -1799,8 +2750,66 @@ app.post('/api/expert-ad-request', async (req, res) => {
   }
 });
 
+// ===== CRASH REPORTING & LOGGING ENDPOINT =====
+const crashLogFile = path.join(__dirname, 'crash_reports.json');
+
+function saveCrashReport(report) {
+  try {
+    let list = [];
+    if (fs.existsSync(crashLogFile)) {
+      list = JSON.parse(fs.readFileSync(crashLogFile, 'utf8') || '[]');
+    }
+    list.unshift(report);
+    if (list.length > 200) list = list.slice(0, 200);
+    fs.writeFileSync(crashLogFile, JSON.stringify(list, null, 2), 'utf8');
+  } catch (err) {
+    console.error("Failed to persist crash report:", err.message);
+  }
+}
+
+app.post('/api/log-crash', limitRequests('crash', 30, 60000), (req, res) => {
+  try {
+    const {
+      fatal,
+      error,
+      breadcrumbs,
+      device,
+      appVersion,
+      platform,
+      user,
+      releaseEnv,
+      timestamp
+    } = req.body || {};
+
+    const report = {
+      id: 'crash_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6),
+      fatal: !!fatal,
+      error: error || { message: 'Unknown error', stack: '' },
+      breadcrumbs: breadcrumbs || [],
+      device: device || {},
+      appVersion: appVersion || '1.4.2',
+      platform: platform || 'web',
+      user: user || { role: 'anonymous' },
+      releaseEnv: releaseEnv || 'production',
+      timestamp: timestamp || new Date().toISOString()
+    };
+
+    console.log(`💥 [CRASH REPORT RECEIVED] [${report.fatal ? 'FATAL' : 'NON-FATAL'}]:`, report.error.message);
+    if (report.error.stack) {
+      console.log("   Stack trace:\n" + report.error.stack);
+    }
+
+    saveCrashReport(report);
+
+    res.json({ success: true, reportId: report.id });
+  } catch (err) {
+    console.error("Crash report logging error:", err.message);
+    res.status(500).json({ error: "Failed to record crash report" });
+  }
+});
+
 // ===== USER ISSUE REPORT ENDPOINT =====
-app.post('/api/report-issue', async (req, res) => {
+app.post('/api/report-issue', limitRequests('issue', 5, 60000), async (req, res) => {
   try {
     const { userId, userName, userRole, category, description, email, phone, lang, platform, userAgent, createdAt } = req.body;
 
@@ -1829,7 +2838,7 @@ app.post('/api/report-issue', async (req, res) => {
     saveIssueReport(reportRecord);
 
     // 2. Send instant response to client
-    res.json({ success: true, message: "Issue report received and recorded", id: reportRecord.id });
+    res.json({ success: true, message: "Issue report received and recorded", id: reportRecord.id, ticketId: reportRecord.id });
 
     // 3. Background tasks: Resend email & Firestore backup
     setImmediate(async () => {
