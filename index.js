@@ -2414,15 +2414,70 @@ function openOtpRequest(reqId, role) {
   return { gatewayReqId: data.r, phone: data.p, expiresAt: data.e, key: payload };
 }
 
+// ===== SMS ABUSE LIMITS =====
+// Every code costs money, so all of this is checked before MSG91 is called.
+const positive = (value, fallback) => Number(value) > 0 ? Number(value) : fallback;
+const OTP_DAILY_LIMIT = positive(process.env.OTP_DAILY_LIMIT, 200); // all codes in one day (UTC)
+const OTP_IP_LIMIT = positive(process.env.OTP_IP_LIMIT, 10); // per caller in 10 minutes; clinics and mobile networks share addresses
+// Country codes that may get a code, e.g. OTP_COUNTRIES=91,55. Without it, every country in the app.
+const OTP_COUNTRIES = (process.env.OTP_COUNTRIES || '').split(',').map(c => c.replace(/\D/g, '')).filter(Boolean);
+
+function checkOtpNumber(cleanPhone) {
+  const place = CALL_COUNTRIES.find(c => cleanPhone.startsWith(c.code));
+  if (!place || (OTP_COUNTRIES.length && !OTP_COUNTRIES.includes(place.code))) {
+    throw httpError(400, "Medko is not available in this country yet");
+  }
+  const number = cleanPhone.slice(place.code.length);
+  if (number.startsWith('0') || !callNumberIn(place, number) || (place.code === '91' && !/^[6-9]/.test(number))) {
+    throw httpError(400, "Please check your phone number");
+  }
+  return place;
+}
+
+function checkOtpLimits(req, role, cleanPhone) {
+  // A signed-in doctor is counted by account, anyone else by address
+  const who = req.identity ? req.identity.uid : req.ip;
+  const minute = 60000;
+  const allowed = [
+    // The caller comes first, so a blocked caller cannot use up someone else's number
+    [`send_${role}_${who}_burst`, OTP_IP_LIMIT, 10 * minute],
+    [`send_${role}_${who}_day`, OTP_IP_LIMIT * 6, 1440 * minute],
+    [`send_${cleanPhone}_burst`, 3, 2 * minute],
+    [`send_${cleanPhone}_hour`, 6, 60 * minute],
+    [`send_${cleanPhone}_day`, 12, 1440 * minute]
+  ].every(([key, max, windowMs]) => checkOtpRateLimit(key, max, windowMs));
+  if (!allowed) throw httpError(429, "Too many codes requested. Please wait a while and try again.");
+}
+
+// Counted in the database, so a server restart does not reset the day. No transaction: people logging
+// in at the same moment must not wait for each other, and going a few codes over the limit is fine.
+async function countOtpToday(country) {
+  const day = new Date().toISOString().slice(0, 10);
+  let used;
+  try {
+    const ref = admin.firestore().collection('otp_usage').doc(day);
+    used = (await ref.get()).data()?.total || 0;
+    if (used < OTP_DAILY_LIMIT) {
+      const one = admin.firestore.FieldValue.increment(1);
+      await ref.set({ total: one, countries: { [country]: one } }, { merge: true });
+    }
+  } catch (e) {
+    console.error("OTP daily count failed:", e.message);
+    throw httpError(503, "Login codes are unavailable right now. Please try again in a few minutes.");
+  }
+  if (used >= OTP_DAILY_LIMIT) {
+    console.error(`🚨 OTP daily limit of ${OTP_DAILY_LIMIT} reached. Check for abuse, or raise OTP_DAILY_LIMIT.`);
+    throw httpError(429, "Login codes are unavailable right now. Please try again later.");
+  }
+}
+
 async function sendOtp(req, res, role) {
   const { phone, countryCode, fullPhone } = req.body;
   if (!phone && !fullPhone) throw httpError(400, "Phone number is required");
-  const cleanPhone = extractCleanPhone(phone, countryCode, fullPhone);
-
-  if (!checkOtpRateLimit(`send_${role}_${cleanPhone}`, 5, 60000) ||
-      !checkOtpRateLimit(`send_ip_${req.ip}`, 30, 60000)) {
-    throw httpError(429, "Too many OTP requests. Please wait a minute before retrying.");
+  if ([phone, countryCode, fullPhone].some(v => v && !['string', 'number'].includes(typeof v))) {
+    throw httpError(400, "Please check your phone number");
   }
+  const cleanPhone = extractCleanPhone(String(phone || ''), String(countryCode || ''), String(fullPhone || ''));
 
   if (isAllowedDemoNumber(cleanPhone)) {
     return res.json({
@@ -2435,6 +2490,19 @@ async function sendOtp(req, res, role) {
 
   // Never fall back to a fixed code for real numbers
   if (!MSG91_AUTH_KEY || !MSG91_WIDGET_ID) throw httpError(503, "SMS service is not configured");
+
+  // Enough to trace abuse later, without keeping whole phone numbers in the log
+  const agent = String(req.headers['user-agent'] || 'no user agent').replace(/[^\x20-\x7e]/g, '').slice(0, 120);
+  const trace = `${role} +${cleanPhone.slice(0, 4)}***${cleanPhone.slice(-2)} from ${req.ip} (${agent})`;
+  try {
+    const place = checkOtpNumber(cleanPhone);
+    checkOtpLimits(req, role, cleanPhone);
+    await countOtpToday(place.country);
+  } catch (e) {
+    console.warn(`[OTP] refused: ${trace}: ${e.message}`);
+    throw e;
+  }
+  console.log(`[OTP] sending: ${trace}`);
 
   const data = await postMSG91('/api/v5/widget/sendOtp', {
     widgetId: MSG91_WIDGET_ID,
