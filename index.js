@@ -328,9 +328,12 @@ async function deletePatientRecords(patientId) {
       const path = name === 'reports' ? null : storedFilePath(file || fileUrl);
       if (path && path.startsWith(`prescriptions/${doctorId}_`)) files.add(path);
     }
-    for (let i = 0; i < docs.length; i += 400) {
+    for (let i = 0; i < docs.length; i += 200) {
       const batch = store.batch();
-      docs.slice(i, i + 400).forEach(doc => batch.delete(doc.ref));
+      docs.slice(i, i + 200).forEach(doc => {
+        batch.delete(doc.ref);
+        if (name === 'appointments') batch.delete(store.collection('payments').doc(doc.id));
+      });
       await batch.commit();
     }
   }
@@ -360,6 +363,13 @@ async function deleteDoctorAccount(doctorId) {
     console.error(`Account deletion: could not stop ads for ${doctorId}:`, e.message);
     throw httpError(502, "We could not stop your ads, so your account was not deleted. Please try again in a few minutes.");
   }
+  const { docs: payments } = await store.collection('payments').where('doctorId', '==', doctorId).get();
+  for (let i = 0; i < payments.length; i += 400) {
+    const batch = store.batch();
+    payments.slice(i, i + 400).forEach(doc => batch.delete(doc.ref));
+    await batch.commit();
+  }
+  await store.collection('doctor_private').doc(doctorId).delete();
   await store.collection('doctors').doc(doctorId).delete();
   await deleteStoredFiles(doctorId, [`signatures/${doctorId}_`]);
 }
