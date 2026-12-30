@@ -370,6 +370,7 @@ async function deleteDoctorAccount(doctorId) {
     await batch.commit();
   }
   await store.collection('doctor_private').doc(doctorId).delete();
+  await deleteDoctorActivity(doctorId);
   await store.collection('doctors').doc(doctorId).delete();
   await deleteStoredFiles(doctorId, [`signatures/${doctorId}_`]);
 }
@@ -1399,6 +1400,11 @@ function requireLocalAdmin(req, res, next) {
     return next();
   }
 
+  // Stop someone from trying many passwords
+  if (providedToken && !checkOtpRateLimit(`admin_${req.ip}`, 20, 15 * 60000)) {
+    return res.status(429).json({ error: "Too many wrong passwords. Please wait 15 minutes." });
+  }
+
   // If request arrives via an external proxy (x-forwarded-for present), it is not a direct local request
   if (forwarded) {
     return res.status(403).send('<h2>403 Forbidden: Admin dashboard is only accessible locally or with valid admin token.</h2>');
@@ -1411,88 +1417,85 @@ function requireLocalAdmin(req, res, next) {
   next();
 }
 
-app.get('/admin', requireLocalAdmin, (req, res) => {
+// The page itself holds no data: it asks for the password and then loads /api/admin/...
+app.get('/admin', (req, res) => {
+  res.set({ 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
   res.sendFile(path.join(__dirname, 'admin.html'));
 });
 
-app.get('/api/admin/data', requireLocalAdmin, (req, res) => {
+// Everything comes from the database: files next to the server are lost at every update
+app.get('/api/admin/data', requireLocalAdmin, async (req, res) => {
   try {
-    const list = loadAdsRegistry();
-    let totalDoctors = list.length;
-    let activeAdsCount = 0;
-    let weeklyAdSpend = 0;
-    let weeklyPlatformFee = 0;
-    let weeklyTotalBilled = 0;
+    if (!adminApp) throw httpError(503, "The database is not connected");
+    const store = admin.firestore();
+    const newest = name => store.collection(name).orderBy('createdAt', 'desc').limit(200).get().then(snap => snap.docs.map(d => d.data()));
+    const [accounts, doctorCount, expertLeads, issueReports] = await Promise.all([
+      store.collection('ad_accounts').get(),
+      store.collection('doctors').count().get(),
+      newest('expert_ad_requests'),
+      newest('issue_reports')
+    ]);
+    const doctors = accounts.empty ? [] : await store.getAll(...accounts.docs.map(a => store.collection('doctors').doc(a.id)));
+
+    const weekly = {}; // per currency: rupees and reais cannot be added up
     const countries = {};
-
-    const campaigns = list.map(c => {
-      const phone = c.phone || '';
-      let countryCode = 'Other';
-      if (phone.startsWith('+55') || phone.startsWith('55')) countryCode = '+55';
-      else if (phone.startsWith('+91') || phone.startsWith('91')) countryCode = '+91';
-      else if (phone.startsWith('+1') || phone.startsWith('1')) countryCode = '+1';
-      countries[countryCode] = (countries[countryCode] || 0) + 1;
-
-      const dailyBudget = Number(c.dailyBudget || c.budget) || 300;
+    const campaigns = accounts.docs.map((snap, i) => {
+      const account = snap.data();
+      const doctor = doctors[i].data() || {};
+      const phone = doctor.adsConfig?.phone || doctor.phone || '';
+      const digits = String(doctor.phone || snap.id).replace(/\D/g, '');
+      const country = ['55', '91', '1'].find(code => digits.startsWith(code));
+      const currency = account.currency || 'INR';
+      const dailyBudget = Number(account.budget) || 0;
       const weeklySpend = dailyBudget * 7;
-      const weeklyFee = Math.round(dailyBudget * 0.25 * 7); // 25% platform profit
-      const totalWeekly = weeklySpend + weeklyFee;
-
-      if (c.enabled) {
-        activeAdsCount++;
-        weeklyAdSpend += weeklySpend;
-        weeklyPlatformFee += weeklyFee;
-        weeklyTotalBilled += totalWeekly;
+      const weeklyTotal = Math.round(dailyBudget * 1.25 * 7); // the price the doctor pays, 25% is the platform's
+      const enabled = account.running === true && account.paidUntil > Date.now();
+      const label = country ? '+' + country : 'Other';
+      countries[label] = (countries[label] || 0) + 1;
+      if (enabled) {
+        const sum = weekly[currency] = weekly[currency] || { spend: 0, fee: 0, billed: 0 };
+        sum.spend += weeklySpend;
+        sum.fee += weeklyTotal - weeklySpend;
+        sum.billed += weeklyTotal;
       }
-
       return {
-        id: c.id,
-        name: c.name || 'Doctor',
-        specialty: c.specialty || c.specialization || 'Doctor',
-        phone: c.phone || '',
-        location: c.location || c.city || 'Local',
-        country: countryCode,
-        dailyBudget,
-        weeklyTotal: totalWeekly,
-        weeklyCut: weeklyFee,
-        enabled: !!c.enabled,
-        spend: c.spend || 0,
-        reach: c.reach || 0,
-        conversions: c.conversions || 0
+        id: snap.id, name: doctor.name || 'Doctor', specialty: doctor.specialization || '', phone,
+        location: doctor.adsConfig?.location || '', country: label, currency, dailyBudget, weeklyTotal,
+        weeklyCut: weeklyTotal - weeklySpend, enabled, paidUntil: account.paidUntil || 0
       };
     });
 
     res.json({
-      totalDoctors,
-      activeAdsCount,
-      weeklyAdSpend,
-      weeklyPlatformFee,
-      weeklyTotalBilled,
-      countries,
-      campaigns,
-      expertLeads: loadExpertLeads(),
-      issueReports: loadIssueReports()
+      totalDoctors: doctorCount.data().count,
+      activeAdsCount: campaigns.filter(c => c.enabled).length,
+      weekly, countries, campaigns, expertLeads, issueReports
     });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+  } catch (error) {
+    sendRouteError(res, "Admin data", error);
   }
 });
 
-app.post('/api/admin/toggle-ad', requireLocalAdmin, (req, res) => {
+app.post('/api/admin/toggle-ad', requireLocalAdmin, async (req, res) => {
   try {
-    const { doctorId, enabled } = req.body;
-    if (!doctorId) return res.status(400).json({ error: "Missing doctorId" });
-
-    const list = loadAdsRegistry();
-    const doc = list.find(d => d.id === doctorId);
-    if (doc) {
-      doc.enabled = !!enabled;
-      saveAdsRegistry(list);
+    const { doctorId, enabled } = req.body || {};
+    if (typeof doctorId !== 'string' || !SAFE_ID.test(doctorId)) throw httpError(400, "Missing doctorId");
+    const customer = getCustomer();
+    if (!customer) throw httpError(503, "Google Ads is not connected");
+    if (enabled) {
+      // Only inside a week the doctor has paid for
+      if (!await getPaidAdWeek(doctorId)) throw httpError(402, "This doctor has no paid ad week, so the ads cannot be started.");
+      const existing = await findDoctorCampaign(customer, doctorId);
+      if (!existing) throw httpError(404, "This doctor has no ad yet. They must start it once in the app.");
+      await admin.firestore().collection('ad_accounts').doc(doctorId).set({ running: true }, { merge: true });
+      await customer.campaigns.update([{ resource_name: existing.campaign.resource_name, status: 'ENABLED' }]);
+    } else {
+      await stopCampaign(customer, doctorId);
     }
-
+    await admin.firestore().collection('doctors').doc(doctorId).update({ 'adsConfig.enabled': !!enabled })
+      .catch(e => console.warn("Ads status note:", e.message));
     res.json({ success: true, doctorId, enabled: !!enabled });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+  } catch (error) {
+    sendRouteError(res, "Admin ads", error);
   }
 });
 
@@ -2886,6 +2889,171 @@ app.post('/api/log-crash', limitRequests('crash', 30, 60000), (req, res) => {
   } catch (err) {
     console.error("Crash report logging error:", err.message);
     res.status(500).json({ error: "Failed to record crash report" });
+  }
+});
+
+// ===== APP ACTIVITY =====
+// Which screens and buttons doctors use, and where they get stuck, for the admin dashboard.
+// Never patient details or typed text: only the names below are accepted, and any free text
+// (error messages) has names in quotes, numbers and email addresses removed.
+//   activity_people - one record per phone: how far it got, its latest problems
+//   activity_log    - what happened, in small groups. Both are deleted after 90 days.
+const ACTIVITY_DAYS = 90;
+const ACTIVITY_EVENTS = new Set(['open', 'screen', 'tap', 'field', 'problem', 'crash', 'code_sent', 'login', 'patient', 'paywall',
+  'plan_open', 'pay_start', 'pay_cancel', 'pay_fail', 'pay_ok', 'ads_start', 'ads_cancel', 'ads_fail', 'ads_ok', 'reason']);
+const ACTIVITY_PROBLEMS = new Set(['problem', 'crash', 'pay_fail', 'ads_fail']);
+const ACTIVITY_REASONS = new Set(['price', 'time', 'unclear', 'payment', 'looking']);
+const ACTIVITY_STEPS = ['open', 'code', 'login', 'ready', 'plan', 'choose', 'pay', 'paid'];
+
+function activityStep(name, detail) {
+  if (name === 'screen') return { 'doc-dash': 'ready', 'doc-subscription': 'plan' }[detail];
+  return { open: 'open', code_sent: 'code', login: 'login', paywall: 'plan', plan_open: 'choose', pay_start: 'pay', pay_ok: 'paid' }[name];
+}
+
+function cleanActivityText(name, value) {
+  const text = String(value ?? '');
+  if (name === 'screen' || name === 'tap' || name === 'field') return /^[\w-]{1,40}$/.test(text) && !/\d{4}/.test(text) ? text : '';
+  if (name === 'reason') return ACTIVITY_REASONS.has(text) ? text : '';
+  if (!ACTIVITY_PROBLEMS.has(name)) return '';
+  return text.replace(/\S+@\S+/g, '#').replace(/(["'`“‘])[^"'`”’]*(["'`”’]|$)/g, '…').replace(/\+?\d[\d\s().-]{4,}\d/g, '#').slice(0, 160).trim();
+}
+
+function readActivity(body, now) {
+  const { device, batch, events, sentAt } = body || {};
+  if (typeof device !== 'string' || !/^[a-z0-9]{20,40}$/.test(device)) throw httpError(400, "Invalid device");
+  if (typeof batch !== 'string' || !/^[a-z0-9]{6,20}$/.test(batch)) throw httpError(400, "Invalid batch");
+  if (!Array.isArray(events) || !events.length || events.length > 60) throw httpError(400, "Invalid events");
+  const skew = Number.isFinite(sentAt) ? now - sentAt : 0; // the phone's clock may be wrong
+  const list = events.filter(e => e && ACTIVITY_EVENTS.has(e.n)).map(e => {
+    const at = Number(e.t) + skew;
+    return { n: e.n, d: cleanActivityText(e.n, e.d), t: at > now - 30 * 86400000 && at <= now ? Math.round(at) : now };
+  });
+  const word = (value, pattern) => pattern.test(String(value ?? '')) ? String(value) : '';
+  return {
+    device, batch, list,
+    about: {
+      platform: word(body.platform, /^(ios|android|web)$/), version: word(body.version, /^[\d.]{1,12}$/), lang: word(body.lang, /^[a-z]{2}$/)
+    },
+    pro: body.pro === true
+  };
+}
+
+app.post('/api/activity', limitRequests('activity', 60, 60000), async (req, res) => {
+  try {
+    if (!adminApp) throw httpError(503, "Not available");
+    const now = Date.now();
+    const { device, batch, list, about, pro } = readActivity(req.body, now);
+    if (!list.length) return res.json({ success: true });
+
+    // Before login there is no token, and an old one must not stop the report
+    const identity = req.headers.authorization ? await readIdentity(req).catch(() => null) : null;
+    const claimed = req.body.doctorId;
+    const doctorId = identity && typeof claimed === 'string' && SAFE_ID.test(claimed) && identity.doctorIds.has(claimed) ? claimed : null;
+    if (doctorId && DEMO_TEST_NUMBERS.includes(doctorId.replace('doc_', ''))) return res.json({ success: true });
+
+    const store = admin.firestore();
+    const personRef = store.collection('activity_people').doc(device);
+    const logRef = store.collection('activity_log').doc(`${device}_${batch}`);
+    await store.runTransaction(async tx => {
+      const [personSnap, logSnap] = await Promise.all([tx.get(personRef), tx.get(logRef)]);
+      if (logSnap.exists) return; // sent twice after a bad connection
+      const person = personSnap.data() || { first: list[0].t, steps: {}, problems: [] };
+      for (const e of list) {
+        const step = activityStep(e.n, e.d);
+        if (step && !person.steps[step]) person.steps[step] = e.t;
+        if (e.n === 'patient') person.patient = true;
+        if (e.n === 'pay_cancel') person.cancelled = e.t;
+        if (e.n === 'pay_fail') person.payFailed = e.t;
+        if (e.n === 'reason' && e.d) person.reason = { t: e.t, v: e.d };
+        if (ACTIVITY_PROBLEMS.has(e.n)) person.problems = [{ t: e.t, n: e.n, d: e.d }, ...person.problems].slice(0, 20);
+      }
+      if (doctorId) person.doctorId = doctorId;
+      // Already paying before tracking began: not someone who decided to subscribe here
+      if (doctorId && pro && !person.steps.paid) person.wasPro = true;
+      tx.set(personRef, { ...person, ...about, last: list[list.length - 1].t, seen: now });
+      tx.create(logRef, { device, at: now, events: list });
+    });
+    res.json({ success: true });
+  } catch (error) {
+    sendRouteError(res, "Activity", error);
+  }
+});
+
+async function deleteAllFound(query) {
+  for (;;) {
+    const { docs } = await query.limit(400).get();
+    if (!docs.length) return;
+    const batch = admin.firestore().batch();
+    docs.forEach(doc => batch.delete(doc.ref));
+    await batch.commit();
+  }
+}
+
+async function deleteDoctorActivity(doctorId) {
+  const store = admin.firestore();
+  const { docs } = await store.collection('activity_people').where('doctorId', '==', doctorId).get();
+  for (const person of docs) {
+    await deleteAllFound(store.collection('activity_log').where('device', '==', person.id));
+    await person.ref.delete();
+  }
+}
+
+async function deleteOldActivity() {
+  if (!adminApp) return;
+  const store = admin.firestore();
+  const before = Date.now() - ACTIVITY_DAYS * 86400000;
+  await deleteAllFound(store.collection('activity_log').where('at', '<', before));
+  await deleteAllFound(store.collection('activity_people').where('seen', '<', before));
+}
+const cleanActivity = () => deleteOldActivity().catch(e => console.error("Old activity was not deleted:", e.message));
+setTimeout(cleanActivity, 60000); // a restart must not postpone it for another day
+setInterval(cleanActivity, 86400000);
+
+app.get('/api/admin/activity', requireLocalAdmin, async (req, res) => {
+  try {
+    if (!adminApp) throw httpError(503, "The database is not connected");
+    const days = [1, 7, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+    const store = admin.firestore();
+    const LIMIT = 2000;
+    const since = Date.now() - days * 86400000;
+    const { docs } = await store.collection('activity_people').where('seen', '>=', since).orderBy('seen', 'desc').limit(LIMIT).get();
+    const people = docs.map(doc => ({ device: doc.id, ...doc.data() }));
+
+    const ids = [...new Set(people.map(p => p.doctorId).filter(Boolean))];
+    const doctors = {};
+    for (let i = 0; i < ids.length; i += 300) {
+      const refs = ids.slice(i, i + 300).map(id => store.collection('doctors').doc(id));
+      for (const snap of await store.getAll(...refs, { fieldMask: ['name', 'clinicName', 'phone', 'subscription'] })) {
+        if (snap.exists) doctors[snap.id] = snap.data();
+      }
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    res.json({
+      days, since, steps: ACTIVITY_STEPS, full: docs.length === LIMIT,
+      people: people.map(({ doctorId, ...p }) => {
+        const doctor = doctors[doctorId];
+        const plan = doctor?.subscription;
+        return {
+          ...p, known: !!doctor, name: doctor?.name || '', clinic: doctor?.clinicName || '', phone: doctor?.phone || '',
+          pro: plan?.status === 'active' && (!plan.expiresAt || plan.expiresAt >= today)
+        };
+      })
+    });
+  } catch (error) {
+    sendRouteError(res, "Admin activity", error);
+  }
+});
+
+app.get('/api/admin/activity/:device', requireLocalAdmin, async (req, res) => {
+  try {
+    if (!adminApp) throw httpError(503, "The database is not connected");
+    const { device } = req.params;
+    if (!/^[a-z0-9]{20,40}$/.test(device)) throw httpError(400, "Invalid device");
+    const { docs } = await admin.firestore().collection('activity_log').where('device', '==', device).get();
+    const events = docs.flatMap(doc => doc.data().events).sort((a, b) => b.t - a.t);
+    res.json({ events: events.slice(0, 500), more: events.length > 500 });
+  } catch (error) {
+    sendRouteError(res, "Admin activity", error);
   }
 });
 

@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Medko Admin Command Center (Private Local)</title>
+  <title>Medko Admin</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://unpkg.com/lucide@1.96.0/dist/umd/lucide.min.js" integrity="sha384-pCpzBAhbUvzob+JhWwO2IDuVvjbxosYZPe/7lSsOKZkaFA1ZrCfu4oSgZrj69AXt" crossorigin="anonymous"></script>
   <style>
     :root {
       --bg: #0F172A;
@@ -65,23 +65,115 @@
 
     /* Notice Box */
     .callout { background: rgba(59, 130, 246, 0.1); border-left: 4px solid var(--primary); padding: 14px 16px; border-radius: 0 8px 8px 0; font-size: 0.85rem; line-height: 1.5; color: #CBD5E1; margin-top: 16px; display: flex; align-items: flex-start; gap: 8px; }
+
+    /* Password, tabs and activity */
+    [hidden] { display: none !important; }
+    .login { max-width: 360px; margin: 12vh auto; background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; padding: 28px; display: grid; gap: 12px; }
+    .login h1 { font-size: 1.3rem; }
+    .login input { font-size: 1rem; padding: 12px; border-radius: 8px; border: 1px solid #64748B; background: var(--bg); color: var(--text); }
+    .login p { color: #FCA5A5; font-size: 0.85rem; min-height: 1.2em; }
+    .login button { justify-content: center; padding: 12px; }
+    :focus-visible { outline: 2px solid #60A5FA; outline-offset: 2px; }
+    .tabs, .range { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    .tabs button, .range button { background: none; color: var(--text-muted); border: 1px solid var(--border); border-radius: 8px; padding: 9px 16px; font-size: 0.9rem; font-weight: 600; cursor: pointer; }
+    .tabs button[aria-selected=true], .range button[aria-pressed=true] { background: #334155; color: var(--text); border-color: #64748B; }
+    .act-help, .act-note { color: var(--text-muted); font-size: 0.85rem; line-height: 1.5; margin: 6px 0 14px; }
+    .act-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 0 20px; }
+    .header > div:last-child { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+    .section-card { min-width: 0; }
+    @media (max-width: 640px) {
+      body { padding: 16px; }
+      .section-card { padding: 16px; }
+      .funnel th:nth-child(2), .funnel td:nth-child(2) { display: none; }
+      .funnel th, .funnel td { padding: 9px 4px; }
+      #view-business .section-card { overflow-x: auto; }
+    }
+    .funnel td { padding: 9px 12px; }
+    .funnel td:nth-child(2) { width: 45%; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .bar { height: 14px; background: #3987E5; border-radius: 0 4px 4px 0; }
+    .item { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-top: 1px solid var(--border); font-size: 0.87rem; line-height: 1.45; }
+    .item span { overflow-wrap: anywhere; }
+    .item small { display: block; color: var(--text-muted); }
+    dialog { margin: auto; width: min(640px, 94vw); max-height: 86vh; background: var(--card-bg); color: var(--text); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+    dialog::backdrop { background: rgba(0,0,0,0.6); }
+    .tl-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+    .tl-head h2 { font-size: 1.1rem; }
+    .tl-day { font-weight: 700; font-size: 0.85rem; margin: 16px 0 4px; }
+    .tl-row { display: grid; grid-template-columns: 62px 1fr; gap: 10px; padding: 5px 0; font-size: 0.87rem; overflow-wrap: anywhere; }
+    .tl-row time { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    .tl-row.bad { color: #FCA5A5; }
+    .tl-row.good { color: #6EE7B7; }
   </style>
 </head>
 <body>
 
-  <div class="container">
+  <!-- Password -->
+  <form id="login" class="login" hidden onsubmit="event.preventDefault(); signIn()">
+    <h1>Medko Admin</h1>
+    <label for="admin-pass">Your admin password</label>
+    <input id="admin-pass" type="password" autocomplete="current-password" required>
+    <p id="login-error" role="alert"></p>
+    <button class="btn-refresh" type="submit">Open dashboard</button>
+  </form>
+
+  <div class="container" id="dashboard" hidden>
     
     <!-- Header -->
     <div class="header">
       <div>
-        <h1><i data-lucide="shield-check" style="width:26px;height:26px;color:#10B981"></i> Medko Admin Command Center <span class="badge-local"><i data-lucide="lock" style="width:12px;height:12px"></i> LOCAL ONLY</span></h1>
-        <p style="font-size:0.8rem; color:var(--text-muted); margin-top:4px;">Private Administrative Console • Direct Financial & Campaign Control</p>
+        <h1>Medko Admin</h1>
       </div>
       <div>
-        <button class="btn-refresh" onclick="loadAdminData()"><i data-lucide="refresh-cw" style="width:14px;height:14px"></i> Refresh Data</button>
+        <button class="btn-refresh" onclick="refresh()"><i data-lucide="refresh-cw" style="width:14px;height:14px"></i> Refresh</button>
+        <button class="btn-refresh" onclick="signOut()">Log out</button>
       </div>
     </div>
 
+    <div class="tabs" role="tablist">
+      <button role="tab" id="tab-activity" onclick="showTab('activity')">What doctors do</button>
+      <button role="tab" id="tab-business" onclick="showTab('business')">Ads, requests and reports</button>
+    </div>
+
+    <!-- What doctors do -->
+    <div id="view-activity">
+      <div class="range" id="range" aria-label="Period"></div>
+      <p id="act-note" class="act-note" role="status">Loading…</p>
+      <div id="act-body" hidden>
+        <div class="kpi-grid" id="act-tiles"></div>
+
+        <div class="section-card">
+          <div class="section-title">Where doctors stop</div>
+          <p class="act-help" id="funnel-help"></p>
+          <table class="funnel"><thead><tr><th>Step</th><th>Phones that got this far</th><th class="num">Phones</th><th class="num">Of all</th><th class="num">Stopped here</th></tr></thead><tbody id="funnel"></tbody></table>
+        </div>
+
+        <div class="act-two">
+          <div class="section-card">
+            <div class="section-title">Why they did not subscribe</div>
+            <p class="act-help">Their own answers, asked after they look at the plan and leave.</p>
+            <div id="reasons"></div>
+          </div>
+          <div class="section-card">
+            <div class="section-title">Problems they ran into</div>
+            <p class="act-help">Most phones affected first. From each phone's latest 20 problems.</p>
+            <div id="problems"></div>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">Each doctor</div>
+          <p class="act-help">Payment problems first, then the ones closest to subscribing.</p>
+          <div style="overflow-x:auto"><table><thead><tr><th>Doctor</th><th>Where they are</th><th>Latest problem</th><th>Last seen</th><th>Phone</th><th></th></tr></thead><tbody id="people"></tbody></table></div>
+          <button class="btn-refresh" id="people-more" hidden onclick="shown += 50; drawPeople()" style="margin-top:14px">Show more</button>
+        </div>
+      </div>
+    </div>
+
+    <dialog id="timeline" onclick="if (event.target === this) this.close()"><div class="tl-head"><h2 id="tl-title"></h2><button class="btn-refresh" onclick="this.closest('dialog').close()">Close</button></div><div id="tl-body"></div></dialog>
+
+    <div id="view-business" hidden>
+    <p id="biz-note" class="act-note" role="status" hidden></p>
     <!-- KPI Grid -->
     <div class="kpi-grid">
       <!-- 1. Money to Keep (Your Profit) -->
@@ -247,6 +339,7 @@
       </div>
     </div>
 
+    </div>
   </div>
 
   <script>
@@ -255,20 +348,215 @@
       if (value === null || value === undefined) return '';
       return String(value).replace(/[&<>"'`]/g, c => '&#' + c.charCodeAt(0) + ';');
     }
+    // ===== PASSWORD =====
+    // Kept only until this browser tab is closed, and sent in a header so it is never part of an address
+    const PASS = 'medko_admin';
+    {
+      const given = new URLSearchParams(location.search).get('token');
+      if (given) { sessionStorage.setItem(PASS, given); history.replaceState(null, '', location.pathname); }
+    }
+    async function api(path, options = {}) {
+      const base = (location.port === '3000') ? 'http://localhost:5001' : '';
+      let res;
+      try {
+        res = await fetch(base + path, { ...options, headers: { 'Content-Type': 'application/json', 'X-Admin-Token': sessionStorage.getItem(PASS) || '' } });
+      } catch (e) {
+        throw new Error('The server did not answer. Check your internet and try again.');
+      }
+      const text = await res.text();
+      let data = {};
+      try { data = JSON.parse(text); } catch (e) {}
+      if (res.status === 403) {
+        const tried = !!sessionStorage.getItem(PASS);
+        sessionStorage.removeItem(PASS);
+        askPassword(tried ? 'That password is not right.' : '');
+        throw Object.assign(new Error('Password needed'), { locked: true });
+      }
+      if (!res.ok) throw new Error(data.error || `The server answered with error ${res.status}.`);
+      return data;
+    }
+    function askPassword(message) {
+      document.getElementById('dashboard').hidden = true;
+      document.getElementById('login').hidden = false;
+      document.getElementById('login-error').textContent = message;
+      document.getElementById('admin-pass').focus();
+    }
+    function signIn() {
+      const box = document.getElementById('admin-pass');
+      sessionStorage.setItem(PASS, box.value.trim());
+      box.value = '';
+      start();
+    }
+    function signOut() { sessionStorage.removeItem(PASS); location.reload(); }
+
+    // ===== WHAT DOCTORS DO =====
+    const STEPS = { open: 'Opened the app', code: 'Asked for a login code', login: 'Logged in', ready: 'Set up their clinic', plan: 'Saw the plan', choose: 'Tapped “Choose Pro”', pay: 'Tapped “Subscribe”', paid: 'Subscribed' };
+    const REASONS = { price: 'The price', time: 'Need more time', unclear: 'Not sure what they get', payment: 'The payment did not work', looking: 'Just looking' };
+    const SCREENS = { login: 'Login', otp: 'Login code', role: 'Doctor or patient', 'doc-onboard': 'Clinic set-up', 'doc-dash': 'Today', 'doc-patients': 'Patients', 'doc-appointments': 'Visits', 'doc-profile': 'Clinic', 'doc-subscription': 'Your plan', 'doc-ads': 'Find new patients (ads)', support: 'Help', 'doc-support': 'Help', guide: 'How to use Medko', privacy: 'Privacy', terms: 'Terms' };
+    const BUTTONS = { handleLogin: 'Get code', handleOTPComplete: 'Confirm code', resendLoginOTP: 'Send code again', confirmRole: 'Continue as doctor or patient', nNext: 'Continue (set-up)', saveDocOnboard: 'Finish set-up', openAddPatientModal: 'Add patient', sendPatientOTP: 'Send code to patient', saveNewPatient: 'Save new patient', showPatientDetail: 'A patient', openNewApptModal: 'Book a visit', saveNewAppt: 'Save visit', showApptDetail: 'A visit', nAdd: '+ button', nMore: 'More (⋯)', nFinish: 'Finish visit', nPay: 'Payment for a visit', nPaid: 'Save payment', openPrescriptionModal: 'Print or share prescription', previewPrescription: 'Preview prescription', subscribePlan: 'Choose Pro', processPayment: 'Subscribe', openClinicDetailsModal: 'Hours and address', showClinicQR: 'Check-in code', openDocEditProfile: 'Your details', openLanguageModal: 'Language', setAppLang: 'Changed language', nLook: 'Appearance', openPermissionsManagerModal: 'Permissions', openReportIssueModal: 'Report a problem', submitIssueReport: 'Send problem report', openExpertAdSetupModal: 'Ask us to set up ads', saveAdsSettings: 'Save ad', processAdsPayment: 'Pay for ads', openAdsExplainerModal: 'How ads work', showNotificationsPanel: 'Notifications', logout: 'Log out', confirmDeleteAccount: 'Delete account', handleBackAction: 'Back', close: 'Closed a pop-up', closeTopModal: 'Closed a pop-up', nShut: 'Closed a pop-up', ask: 'App activity setting', share: 'Answered app activity', answer: 'Answered “What stopped you?”' };
+    const words = name => { const text = String(name).replace(/^n(?=[A-Z])/, '').replace(/[-_]/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase(); return text.charAt(0).toUpperCase() + text.slice(1); };
+    const buttonName = id => id.startsWith('go-') ? 'Go to ' + (SCREENS[id.slice(3)] || words(id.slice(3))) : BUTTONS[id] || words(id);
+    const problemText = p => ({ crash: 'App error: ', pay_fail: 'Subscription payment failed: ', ads_fail: 'Ad payment failed: ' }[p.n] || '') + (p.d || 'no details').replace(/^\/(api\/)?/, '');
+    function eventText(e) {
+      switch (e.n) {
+        case 'open': return 'Opened the app';
+        case 'screen': return 'Screen: ' + (SCREENS[e.d] || words(e.d));
+        case 'tap': return 'Tapped: ' + buttonName(e.d);
+        case 'field': return 'Something missing or wrong in a field: ' + words(e.d);
+        case 'code_sent': return 'Login code sent';
+        case 'login': return 'Logged in';
+        case 'paywall': return 'Stopped: this needs Medko Pro';
+        case 'plan_open': return 'Saw the price and “Subscribe” button';
+        case 'pay_start': return 'The store payment started';
+        case 'pay_cancel': return 'Cancelled the subscription payment';
+        case 'pay_ok': return 'Subscribed';
+        case 'ads_start': return 'Started an ad payment';
+        case 'ads_cancel': return 'Closed the ad payment';
+        case 'ads_ok': return 'Paid for ads';
+        case 'reason': return 'What stopped them: ' + (REASONS[e.d] || e.d);
+        case 'patient': return 'Chose “patient”, so tracking stopped';
+        default: return 'Problem: ' + problemText(e);
+      }
+    }
+    const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 2 ? 'Just now' : m < 60 ? `${m} minutes ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : m < 2880 ? 'Yesterday' : `${Math.round(m / 1440)} days ago`; };
+    let days = 30, shown = 50, people = [], steps = [];
+
+    // How far a phone got. A later step counts for the earlier ones too, such as someone who was already logged in.
+    const reached = p => p.pro ? steps.length - 1 : steps.reduce((far, step, i) => p.steps[step] ? i : far, 0);
+    function standing(p) {
+      const paidStep = steps.length - 1;
+      if (p.far === paidStep) return p.pro ? 'Subscribed' : 'Had subscribed, not active now';
+      if (p.payFailed && p.payFailed >= (p.cancelled || 0)) return 'Payment failed';
+      if (p.cancelled) return 'Cancelled the payment';
+      return STEPS[steps[p.far]];
+    }
+
+    async function loadActivity() {
+      document.getElementById('range').innerHTML = [[1, 'Last 24 hours'], [7, '7 days'], [30, '30 days'], [90, '90 days']]
+        .map(([n, label]) => `<button aria-pressed="${n === days}" onclick="days = ${n}; shown = 50; loadActivity()">${label}</button>`).join('');
+      const note = document.getElementById('act-note');
+      const asked = days;
+      try {
+        const data = await api('/api/admin/activity?days=' + days);
+        if (asked !== days) return; // another period was chosen meanwhile
+        steps = data.steps;
+        people = data.people.filter(p => !p.patient).map(p => ({ ...p, far: reached(p) }));
+        const patients = data.people.length - people.length;
+        note.textContent = !people.length ? 'Nothing recorded in this period yet. It fills up once doctors use the app version with activity tracking.'
+          : `One phone counts once. Phones used in this period, with everything they have done so far.${patients ? ` ${patients} where someone chose “patient” ${patients === 1 ? 'is' : 'are'} left out.` : ''}${data.full ? ' Only the latest 2,000 phones are shown.' : ''}`;
+        document.getElementById('act-body').hidden = !people.length;
+        if (people.length) drawActivity(data.since);
+      } catch (e) {
+        if (!e.locked) note.textContent = e.message;
+      }
+    }
+
+    function drawActivity(since) {
+      const fresh = people.filter(p => !p.wasPro); // people who already paid before tracking say nothing about deciding
+      const got = steps.map((_, i) => fresh.filter(p => p.far >= i).length);
+      const all = got[0];
+      const at = step => got[steps.indexOf(step)];
+      const share = n => all ? Math.round(n / all * 100) + '%' : '–';
+      const tile = (title, value, sub) => `<div class="kpi-card"><div class="kpi-title">${title}</div><div class="kpi-value">${value}</div><div class="kpi-sub">${sub}</div></div>`;
+      const troubled = people.filter(p => p.problems.some(x => x.t >= since)).length;
+      document.getElementById('act-tiles').innerHTML =
+        tile('Phones using the app', people.length, `${people.length - all} already subscribed before tracking`) +
+        tile('Saw the plan', at('plan'), `${share(at('plan'))} of phones not yet subscribed at the start`) +
+        tile('Subscribed', at('paid'), at('plan') ? `${Math.round(at('paid') / at('plan') * 100)}% of those who saw the plan` : 'Nobody has seen the plan yet') +
+        tile('Had a problem', troubled, 'An error or a failed payment in this period');
+
+      const lost = got.map((n, i) => i < got.length - 1 ? n - got[i + 1] : 0);
+      const worst = lost.indexOf(Math.max(...lost));
+      document.getElementById('funnel-help').textContent = !all ? 'Everyone in this period had already subscribed.'
+        : lost[worst] ? `Most stop after “${STEPS[steps[worst]]}”: ${lost[worst]} went no further.` : 'Everyone subscribed.';
+      document.getElementById('funnel').innerHTML = steps.map((step, i) => `<tr title="${got[i]} of ${all} phones"><td>${STEPS[step]}</td><td><div class="bar" style="width:${all ? got[i] / all * 100 : 0}%"></div></td><td class="num">${got[i]}</td><td class="num">${share(got[i])}</td><td class="num">${i < steps.length - 1 ? lost[i] : ''}</td></tr>`).join('');
+
+      const count = {};
+      people.forEach(p => { if (p.reason && p.reason.t >= since) count[p.reason.v] = (count[p.reason.v] || 0) + 1; });
+      document.getElementById('reasons').innerHTML = Object.entries(count).sort((a, b) => b[1] - a[1])
+        .map(([k, n]) => `<div class="item"><span>${esc(REASONS[k] || k)}</span><b>${n}</b></div>`).join('') || '<p class="act-help">No answers yet.</p>';
+
+      const found = {};
+      people.forEach(p => {
+        const seen = new Set();
+        p.problems.filter(x => x.t >= since).forEach(x => {
+          const text = problemText(x), f = found[text] = found[text] || { phones: 0, last: 0 };
+          if (!seen.has(text)) { seen.add(text); f.phones++; }
+          f.last = Math.max(f.last, x.t);
+        });
+      });
+      document.getElementById('problems').innerHTML = Object.entries(found).sort((a, b) => b[1].phones - a[1].phones || b[1].last - a[1].last).slice(0, 12)
+        .map(([text, f]) => `<div class="item"><span>${esc(text)}<small>Last: ${ago(f.last)}</small></span><b>${f.phones}</b></div>`).join('') || '<p class="act-help">No problems recorded.</p>';
+
+      const stuck = p => p.far < steps.length - 1 && p.payFailed ? 2 : p.far < steps.length - 1 && p.cancelled ? 1 : 0;
+      people.sort((a, b) => stuck(b) - stuck(a) || (a.far === steps.length - 1) - (b.far === steps.length - 1) || b.far - a.far || b.last - a.last);
+      drawPeople();
+    }
+
+    function drawPeople() {
+      document.getElementById('people').innerHTML = people.slice(0, shown).map((p, i) => {
+        const digits = String(p.phone || '').replace(/\D/g, '');
+        const problem = p.problems[0];
+        return `<tr>
+          <td><strong>${p.known ? esc(p.name || 'No name yet') : 'Not logged in yet'}</strong><div style="font-size:0.75rem;color:var(--text-muted)">${esc(p.clinic)}</div></td>
+          <td>${esc(standing(p))}${p.reason ? `<div style="font-size:0.75rem;color:var(--text-muted)">Said: ${esc(REASONS[p.reason.v] || '')}</div>` : ''}</td>
+          <td style="max-width:260px;overflow-wrap:anywhere">${problem ? `${esc(problemText(problem))}<div style="font-size:0.75rem;color:var(--text-muted)">${ago(problem.t)}</div>` : '–'}</td>
+          <td style="white-space:nowrap">${ago(p.last)}</td>
+          <td><div style="white-space:nowrap">${esc({ ios: 'iPhone', android: 'Android', web: 'Browser' }[p.platform] || '')} ${esc(p.version)}</div>${digits ? `<div style="display:flex;gap:6px;margin-top:4px"><a class="action-btn btn-call" href="tel:+${digits}">Call</a><a class="action-btn btn-wa" target="_blank" rel="noopener" href="https://wa.me/${digits}">WhatsApp</a></div>` : ''}</td>
+          <td><button class="btn-refresh" onclick="openTimeline(${i})">Timeline</button></td></tr>`;
+      }).join('');
+      document.getElementById('people-more').hidden = people.length <= shown;
+    }
+
+    async function openTimeline(i) {
+      const p = people[i], box = document.getElementById('tl-body');
+      document.getElementById('tl-title').textContent = p.known ? p.name || 'No name yet' : 'Not logged in yet';
+      box.textContent = 'Loading…';
+      document.getElementById('timeline').showModal();
+      try {
+        const { events, more } = await api('/api/admin/activity/' + p.device);
+        let day = '';
+        box.innerHTML = events.map(e => {
+          const d = new Date(e.t), date = d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+          const head = date === day ? '' : `<div class="tl-day">${date}</div>`;
+          day = date;
+          const kind = /^(problem|crash|pay_fail|ads_fail|pay_cancel)$/.test(e.n) ? 'bad' : /^(pay_ok|ads_ok)$/.test(e.n) ? 'good' : '';
+          return `${head}<div class="tl-row ${kind}"><time>${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time><span>${esc(eventText(e))}</span></div>`;
+        }).join('') + (more ? '<p class="act-help">Only the latest 500 are shown.</p>' : '') || 'Nothing recorded.';
+      } catch (e) {
+        if (e.locked) document.getElementById('timeline').close(); else box.textContent = e.message;
+      }
+    }
+
+    function showTab(name) {
+      for (const tab of ['activity', 'business']) {
+        document.getElementById('view-' + tab).hidden = tab !== name;
+        document.getElementById('tab-' + tab).setAttribute('aria-selected', tab === name);
+      }
+    }
+    function refresh() { loadActivity(); loadAdminData(); }
+    async function start() {
+      try {
+        await api('/api/admin/data'); // is the password right?
+      } catch (e) {
+        if (e.locked) return;
+      }
+      document.getElementById('login').hidden = true;
+      document.getElementById('dashboard').hidden = false;
+      refresh();
+    }
+
+    const money = (n, currency) => new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: 0 }).format(n || 0);
     async function loadAdminData() {
       try {
-        const apiBase = (location.port === '3000') ? 'http://localhost:5001' : '';
-        const res = await fetch(apiBase + '/api/admin/data').catch(() => null);
-        if (!res || !res.ok) {
-          console.log("ℹ️ [Admin Note] Backend server on port 5001 not connected in static preview.");
-          return;
-        }
-        const data = await res.json();
+        const data = await api('/api/admin/data');
+        document.getElementById('biz-note').hidden = true;
 
         // Populate KPIs
-        document.getElementById('kpi-profit').textContent = '₹' + (data.weeklyPlatformFee || 0).toLocaleString();
-        document.getElementById('kpi-spend').textContent = '₹' + (data.weeklyAdSpend || 0).toLocaleString();
-        document.getElementById('kpi-billed').textContent = '₹' + (data.weeklyTotalBilled || 0).toLocaleString();
+        // One amount per currency
+        for (const [id, key] of [['kpi-profit', 'fee'], ['kpi-spend', 'spend'], ['kpi-billed', 'billed']]) {
+          document.getElementById(id).textContent = Object.entries(data.weekly).map(([currency, sum]) => money(sum[key], currency)).join(' + ') || '0';
+        }
         document.getElementById('kpi-active-docs').textContent = (data.activeAdsCount || 0);
         document.getElementById('kpi-total-docs').textContent = (data.totalDoctors || 0);
 
@@ -310,9 +598,9 @@
                     ${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" class="action-btn btn-wa" title="WhatsApp Doctor"><i data-lucide="message-circle" style="width:12px;height:12px;"></i> WhatsApp</a>` : ''}
                   </div>
                 </td>
-                <td><strong>₹${esc(c.dailyBudget)}</strong>/day</td>
-                <td><strong>₹${esc(c.weeklyTotal)}</strong>/week</td>
-                <td style="color:#34D399; font-weight:700;">+₹${esc(c.weeklyCut)}</td>
+                <td><strong>${esc(money(c.dailyBudget, c.currency))}</strong>/day</td>
+                <td><strong>${esc(money(c.weeklyTotal, c.currency))}</strong>/week</td>
+                <td style="color:#34D399; font-weight:700;">+${esc(money(c.weeklyCut, c.currency))}</td>
                 <td>${statusBadge}</td>
                 <td>
                   <button class="action-btn btn-toggle" style="background:${toggleColor};" onclick="toggleDoctorAd('${String(c.id).replace(/[^\w-]/g, '')}', ${!c.enabled})">
@@ -511,34 +799,26 @@
         setTimeout(() => { if (window.lucide) lucide.createIcons(); }, 15);
 
       } catch (err) {
-        console.error("Admin Load Error:", err);
+        if (err.locked) return;
+        const note = document.getElementById('biz-note');
+        note.textContent = err.message;
+        note.hidden = false;
       }
     }
 
     async function toggleDoctorAd(doctorId, newStatus) {
       if (!confirm(`Are you sure you want to ${newStatus ? 'RESUME' : 'PAUSE'} ads for this doctor?`)) return;
       try {
-        const apiBase = (location.port === '3000') ? 'http://localhost:5001' : '';
-        const res = await fetch(apiBase + '/api/admin/toggle-ad', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ doctorId, enabled: newStatus })
-        });
-        const result = await res.json();
-        if (result.success) {
-          loadAdminData();
-        } else {
-          alert('Error: ' + (result.error || 'Failed to update'));
-        }
+        await api('/api/admin/toggle-ad', { method: 'POST', body: JSON.stringify({ doctorId, enabled: newStatus }) });
+        loadAdminData();
       } catch (e) {
-        alert('Server connection error: ' + e.message);
+        if (!e.locked) alert(e.message);
       }
     }
 
-    // Load immediately on page load
-    loadAdminData();
-    // Auto-refresh every 30 seconds
-    setInterval(loadAdminData, 30000);
+    showTab('activity');
+    start();
+    setInterval(() => { if (!document.hidden && !document.getElementById('dashboard').hidden) refresh(); }, 60000);
   </script>
 </body>
 </html>
