@@ -2733,8 +2733,9 @@ app.post('/api/ai-support', limitRequests('ai', 15, 60000), async (req, res) => 
       }
     };
 
+    // The fast model goes first: the app stops waiting after 20 seconds, so both tries must fit in that
     // Without a key the fallback reply below points people to the support team
-    const modelsToTry = GEMINI_API_KEY ? ['gemini-3.8-flash', 'gemini-3.6-flash'] : [];
+    const modelsToTry = GEMINI_API_KEY ? ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] : [];
     let replyText = null;
     let lastError = GEMINI_API_KEY ? null : "GEMINI_API_KEY is not set";
 
@@ -2746,7 +2747,7 @@ app.post('/api/ai-support', limitRequests('ai', 15, 60000), async (req, res) => 
           try { fetchFn = require('node-fetch'); } catch (e) {}
         }
         const controller = new AbortController();
-        const geminiTimeout = setTimeout(() => controller.abort(), 8000);
+        const geminiTimeout = setTimeout(() => controller.abort(), 9000);
         const resp = await fetchFn(geminiUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
@@ -2764,7 +2765,7 @@ app.post('/api/ai-support', limitRequests('ai', 15, 60000), async (req, res) => 
         }
         lastError = `${model}: ${data.error?.message || data.candidates?.[0]?.finishReason || 'empty reply'}`;
       } catch (err) {
-        lastError = err.message;
+        lastError = `${model}: ${err.message}`;
       }
     }
 
