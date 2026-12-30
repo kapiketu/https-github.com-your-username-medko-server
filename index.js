@@ -2727,19 +2727,20 @@ app.post('/api/ai-support', limitRequests('ai', 15, 60000), async (req, res) => 
       },
       contents: contents,
       generationConfig: {
-        temperature: 0.7,
-        maxOutputTokens: 600
+        // The limit includes the model's thinking, so leave room for the reply itself
+        maxOutputTokens: 2048,
+        thinkingConfig: { thinkingLevel: 'low' }
       }
     };
 
     // Without a key the fallback reply below points people to the support team
-    const modelsToTry = GEMINI_API_KEY ? ['gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro'] : [];
+    const modelsToTry = GEMINI_API_KEY ? ['gemini-3.8-flash', 'gemini-3.6-flash'] : [];
     let replyText = null;
     let lastError = GEMINI_API_KEY ? null : "GEMINI_API_KEY is not set";
 
     for (const model of modelsToTry) {
       try {
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
         let fetchFn = globalThis.fetch;
         if (!fetchFn) {
           try { fetchFn = require('node-fetch'); } catch (e) {}
@@ -2748,19 +2749,20 @@ app.post('/api/ai-support', limitRequests('ai', 15, 60000), async (req, res) => 
         const geminiTimeout = setTimeout(() => controller.abort(), 8000);
         const resp = await fetchFn(geminiUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
           body: JSON.stringify(payload),
           signal: controller.signal
         });
         clearTimeout(geminiTimeout);
 
         const data = await resp.json();
-        if (data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
-          replyText = data.candidates[0].content.parts[0].text;
+        const parts = data.candidates?.[0]?.content?.parts || [];
+        const text = parts.filter(part => part.text && !part.thought).map(part => part.text).join('');
+        if (text) {
+          replyText = text;
           break;
-        } else if (data.error) {
-          lastError = data.error.message;
         }
+        lastError = `${model}: ${data.error?.message || data.candidates?.[0]?.finishReason || 'empty reply'}`;
       } catch (err) {
         lastError = err.message;
       }
